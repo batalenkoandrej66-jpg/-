@@ -48,22 +48,58 @@ object NetworkValidators {
         return macRegex.matches(trimmed)
     }
 
+    data class ParsedEndpoint(
+        val host: String,
+        val port: Int?,
+        val useTls: Boolean
+    )
+
+    private val tunnelDomains = listOf(".trycloudflare.com", ".ngrok-free.app", ".ngrok.io", ".loca.lt", ".serveo.net")
+
     /**
-     * Strips ws://, wss://, http://, https://, paths, and splits accidental IP:PORT input.
+     * Parses LAN IP, IP:PORT, ws://, wss://, https://, and Cloudflare Tunnel URLs.
      */
-    fun sanitizeHostAndPort(rawInput: String, fallbackPort: Int? = null): Pair<String, Int?> {
+    fun parseEndpoint(rawInput: String, fallbackPort: Int? = null, fallbackTls: Boolean = false): ParsedEndpoint {
+        val lower = rawInput.trim().lowercase()
+        val explicitTls = lower.startsWith("wss://") || lower.startsWith("https://")
+        val explicitPlain = lower.startsWith("ws://") || lower.startsWith("http://")
+
         var s = rawInput.trim()
             .removePrefix("ws://")
             .removePrefix("wss://")
             .removePrefix("http://")
             .removePrefix("https://")
         s = s.substringBefore("/").substringBefore("?").trim()
+
+        var hostPart = s
+        var portPart: Int? = fallbackPort
         if (s.contains(":") && s.count { it == ':' } == 1) {
-            val hostPart = s.substringBefore(":").trim()
-            val portPart = s.substringAfter(":").filter(Char::isDigit).toIntOrNull()
-            return hostPart to (portPart?.takeIf { it in 1..65535 } ?: fallbackPort)
+            hostPart = s.substringBefore(":").trim()
+            portPart = s.substringAfter(":").filter(Char::isDigit).toIntOrNull()
+                ?.takeIf { it in 1..65535 } ?: fallbackPort
         }
-        return s to fallbackPort
+
+        val isTunnelDomain = tunnelDomains.any { hostPart.lowercase().endsWith(it) }
+        val useTls = when {
+            explicitTls -> true
+            explicitPlain -> false
+            isTunnelDomain -> true
+            else -> fallbackTls
+        }
+        val finalPort = if (useTls && !s.contains(":") && (fallbackPort == null || fallbackPort == 8765 || fallbackPort == 5900)) {
+            443
+        } else {
+            portPart
+        }
+        return ParsedEndpoint(hostPart, finalPort, useTls)
+    }
+
+    /**
+     * Strips ws://, wss://, http://, https://, paths, and splits accidental IP:PORT input.
+     */
+    fun sanitizeHostAndPort(rawInput: String, fallbackPort: Int? = null): Pair<String, Int?> {
+        val parsed = parseEndpoint(rawInput, fallbackPort)
+        return parsed.host to parsed.port
     }
 }
 
@@ -148,15 +184,59 @@ class NetworkTools(private val context: Context) {
     }
 
     /**
-     * Real local /24 subnet TCP port scanner for PulseDeck WS (8765) and VNC (5900).
+     * Instant UDP auto-discovery on port 8766 followed by /24 TCP port scan (8765 / 5900).
      */
     suspend fun scanLocalNetwork(
         onProgress: (Float) -> Unit,
         onHostFound: (DiscoveredHost) -> Unit
     ): List<DiscoveredHost> = withContext(Dispatchers.IO) {
+        val found = java.util.Collections.synchronizedList(mutableListOf<DiscoveredHost>())
         val localIp = getLocalIpv4Address() ?: return@withContext emptyList()
+
+        // 1. Instant UDP broadcast discovery for PulseDeck PC Host
+        runCatching {
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                sock.soTimeout = 350
+                val payload = "PULSEDECK_DISCOVER".toByteArray(Charsets.UTF_8)
+                val bcastList = listOfNotNull(
+                    detectSubnetBroadcast(),
+                    "255.255.255.255"
+                ).distinct()
+                val sentAt = System.nanoTime()
+                for (bcast in bcastList) {
+                    runCatching {
+                        sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(bcast), 8766))
+                    }
+                }
+                val buf = ByteArray(1024)
+                val deadline = System.currentTimeMillis() + 900L
+                while (isActive && System.currentTimeMillis() < deadline) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        sock.receive(pkt)
+                        val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                        val json = org.json.JSONObject(text)
+                        if (json.optString("app") == "PulseDeck") {
+                            val ip = pkt.address.hostAddress ?: continue
+                            val port = json.optInt("port", RemoteProtocol.PULSEDECK_WS.defaultPort)
+                            val rtt = ((System.nanoTime() - sentAt) / 1_000_000L).toInt().coerceAtLeast(1)
+                            val host = DiscoveredHost(ip, port, RemoteProtocol.PULSEDECK_WS, rtt)
+                            if (found.none { it.ipAddress == ip && it.port == port }) {
+                                found.add(host)
+                                onHostFound(host)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+        }
+        onProgress(0.15f)
+
         val parts = localIp.split(".")
-        if (parts.size != 4) return@withContext emptyList()
+        if (parts.size != 4) return@withContext found.sortedBy { it.latencyMs }
         val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
 
         val targets = listOf(
@@ -166,7 +246,6 @@ class NetworkTools(private val context: Context) {
         val totalHosts = 254
         val done = java.util.concurrent.atomic.AtomicInteger(0)
         val semaphore = Semaphore(28)
-        val found = java.util.Collections.synchronizedList(mutableListOf<DiscoveredHost>())
 
         coroutineScope {
             (1..254).map { octet ->
@@ -174,21 +253,24 @@ class NetworkTools(private val context: Context) {
                     if (!isActive) return@async
                     val ip = "$prefix.$octet"
                     if (ip == localIp) {
-                        onProgress(done.incrementAndGet().toFloat() / totalHosts)
+                        onProgress(0.15f + 0.85f * (done.incrementAndGet().toFloat() / totalHosts))
                         return@async
                     }
                     semaphore.withPermit {
                         for ((proto, port) in targets) {
                             if (!isActive) break
+                            if (found.any { it.ipAddress == ip && it.port == port }) continue
                             val rtt = pingHost(ip, port, timeoutMs = 280)
                             if (rtt > 0) {
                                 val host = DiscoveredHost(ip, port, proto, rtt)
-                                found.add(host)
-                                onHostFound(host)
+                                if (found.none { it.ipAddress == ip && it.port == port }) {
+                                    found.add(host)
+                                    onHostFound(host)
+                                }
                             }
                         }
                     }
-                    onProgress(done.incrementAndGet().toFloat() / totalHosts)
+                    onProgress(0.15f + 0.85f * (done.incrementAndGet().toFloat() / totalHosts))
                 }
             }.awaitAll()
         }

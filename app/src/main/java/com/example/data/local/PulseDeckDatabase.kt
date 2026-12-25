@@ -15,7 +15,7 @@ import kotlinx.coroutines.launch
         ControlPresetEntity::class,
         SessionLogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class PulseDeckDatabase : RoomDatabase() {
@@ -27,6 +27,12 @@ abstract class PulseDeckDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: PulseDeckDatabase? = null
 
+        private val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pc_profiles ADD COLUMN useTls INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): PulseDeckDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -34,6 +40,7 @@ abstract class PulseDeckDatabase : RoomDatabase() {
                     PulseDeckDatabase::class.java,
                     "pulsedeck.db"
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .addCallback(SeedPresetsCallback())
                     .build()
                 INSTANCE = instance

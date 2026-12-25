@@ -86,7 +86,9 @@ FALLBACK_KEYS = {
 }
 
 
+import platform
 import re
+import shutil
 import subprocess
 import urllib.request
 
@@ -213,7 +215,10 @@ def open_windows_firewall_port(port: int) -> tuple[bool, str]:
         cmd = (
             f'netsh advfirewall firewall delete rule name="{rule_name}" & '
             f'netsh advfirewall firewall add rule name="{rule_name}" '
-            f'dir=in action=allow protocol=TCP localport={port} profile=any'
+            f'dir=in action=allow protocol=TCP localport={port} profile=any & '
+            f'netsh advfirewall firewall delete rule name="PulseDeck Discovery" & '
+            f'netsh advfirewall firewall add rule name="PulseDeck Discovery" '
+            f'dir=in action=allow protocol=UDP localport=8766 profile=any'
         )
         res = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmd}", None, 0)
         if res > 32:
@@ -512,6 +517,38 @@ class HostServerController:
                 self._emit("fps", 0)
                 self._emit("log", f"Отключён {client_ip}")
 
+        async def discovery_loop():
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("0.0.0.0", 8766))
+                sock.setblocking(False)
+                self._emit("log", "Автопоиск в Wi-Fi активен (UDP 8766)")
+                loop = asyncio.get_running_loop()
+                while not self._stop_event.is_set():
+                    try:
+                        data, addr = await asyncio.wait_for(loop.sock_recvfrom(sock, 1024), timeout=0.6)
+                    except asyncio.TimeoutError:
+                        continue
+                    if b"PULSEDECK_DISCOVER" in data:
+                        reply = json.dumps(
+                            {
+                                "app": "PulseDeck",
+                                "name": socket.gethostname(),
+                                "port": port,
+                            }
+                        ).encode("utf-8")
+                        await loop.sock_sendto(sock, reply, addr)
+            except Exception as exc:
+                self._emit("log", f"Автопоиск UDP 8766 недоступен: {exc}")
+            finally:
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
         async with websockets.serve(
             handle_client,
             "0.0.0.0",
@@ -521,7 +558,199 @@ class HostServerController:
         ):
             self._emit("started", port)
             self._emit("log", f"Сервер запущен: ws://0.0.0.0:{port}/stream")
+            disc_task = asyncio.create_task(discovery_loop())
             await self._stop_event.wait()
+            disc_task.cancel()
+            try:
+                await disc_task
+            except asyncio.CancelledError:
+                pass
+
+
+class CloudflareTunnelManager:
+    """Управляет бесплатным Cloudflare Quick Tunnel (wss:// без проброса портов)."""
+
+    _URL_RE = re.compile(r"https://([a-z0-9-]+(?:\.[a-z0-9-]+)*\.trycloudflare\.com)", re.I)
+
+    def __init__(self, ui_queue: "queue.Queue[tuple]"):
+        self.ui_queue = ui_queue
+        self._proc = None
+        self._thread = None
+        self._stopping = False
+        self.running = False
+        self.current_url = ""
+
+    def _emit(self, kind: str, payload):
+        self.ui_queue.put((kind, payload))
+
+    @staticmethod
+    def _writable_dir() -> str:
+        if sys.platform.startswith("win"):
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            path = os.path.join(base, "PulseDeck")
+        else:
+            path = os.path.join(os.path.expanduser("~"), ".local", "share", "pulsedeck")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @classmethod
+    def find_binary(cls):
+        name = "cloudflared.exe" if sys.platform.startswith("win") else "cloudflared"
+        app_dir = (
+            os.path.dirname(os.path.abspath(sys.executable))
+            if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__))
+        )
+        candidates = [
+            os.path.join(app_dir, name),
+            os.path.join(cls._writable_dir(), name),
+        ]
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        in_path = shutil.which("cloudflared")
+        return in_path if in_path else None
+
+    @staticmethod
+    def download_url():
+        machine = platform.machine().lower()
+        if sys.platform.startswith("win"):
+            arch = "386" if machine in ("x86", "i386", "i686") else "amd64"
+            return (
+                f"https://github.com/cloudflare/cloudflared/releases/latest/download/"
+                f"cloudflared-windows-{arch}.exe"
+            )
+        if sys.platform.startswith("linux"):
+            arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+            return (
+                f"https://github.com/cloudflare/cloudflared/releases/latest/download/"
+                f"cloudflared-linux-{arch}"
+            )
+        return None
+
+    def start(self, port: int, allow_download: bool = False):
+        if self.running:
+            return
+        self.running = True
+        self._stopping = False
+        self.current_url = ""
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(port, allow_download),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self):
+        self._stopping = True
+        self.running = False
+        self.current_url = ""
+        proc = self._proc
+        self._proc = None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            except Exception:
+                pass
+
+    def _download_binary(self) -> str:
+        url = self.download_url()
+        if not url:
+            raise RuntimeError(
+                "Автозагрузка cloudflared не поддерживается для этой ОС. "
+                "Установите cloudflared вручную (например: brew install cloudflared)."
+            )
+        name = "cloudflared.exe" if sys.platform.startswith("win") else "cloudflared"
+        target = os.path.join(self._writable_dir(), name)
+        tmp = target + ".download"
+        self._emit("tunnel_status", "Скачивание cloudflared…")
+        self._emit("log", "Скачивание официального клиента Cloudflare Tunnel…")
+        req = urllib.request.Request(url, headers={"User-Agent": "PulseDeck-PC-Host"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+            while not self._stopping:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if self._stopping:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise InterruptedError("Отменено пользователем")
+        os.replace(tmp, target)
+        if not sys.platform.startswith("win"):
+            os.chmod(target, 0o755)
+        self._emit("log", f"cloudflared сохранён: {target}")
+        return target
+
+    def _run(self, port: int, allow_download: bool):
+        emitted_url = False
+        last_lines: list[str] = []
+        try:
+            binary = self.find_binary()
+            if not binary:
+                if not allow_download:
+                    raise RuntimeError("cloudflared не найден.")
+                binary = self._download_binary()
+
+            if self._stopping:
+                return
+
+            self._emit("tunnel_status", "Создание туннеля…")
+            self._emit("log", f"Запуск Cloudflare Tunnel для 127.0.0.1:{port}…")
+            kwargs = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "errors": "ignore",
+                "bufsize": 1,
+            }
+            if sys.platform.startswith("win"):
+                kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+
+            proc = subprocess.Popen(
+                [binary, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                **kwargs,
+            )
+            self._proc = proc
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self._stopping:
+                    break
+                line = raw_line.strip()
+                if line:
+                    last_lines.append(line)
+                    if len(last_lines) > 6:
+                        last_lines.pop(0)
+                if not emitted_url:
+                    match = self._URL_RE.search(line)
+                    if match:
+                        emitted_url = True
+                        wss_url = f"wss://{match.group(1)}"
+                        self.current_url = wss_url
+                        self._emit("tunnel_url", wss_url)
+                        self._emit("log", f"Интернет-туннель готов: {wss_url}")
+
+            proc.wait(timeout=3)
+            if not self._stopping and not emitted_url:
+                detail = last_lines[-1] if last_lines else "нет вывода от cloudflared"
+                self._emit("error", f"Не удалось создать интернет-туннель: {detail}")
+        except InterruptedError:
+            pass
+        except Exception as exc:
+            if not self._stopping:
+                self._emit("error", f"Ошибка интернет-туннеля: {exc}")
+        finally:
+            self._proc = None
+            self.running = False
+            self.current_url = ""
+            self._emit("tunnel_stopped", None)
 
 
 class PulseDeckHostApp:
@@ -541,17 +770,19 @@ class PulseDeckHostApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("PulseDeck PC Host")
-        self.root.geometry("560x730")
-        self.root.minsize(500, 660)
+        self.root.geometry("560x835")
+        self.root.minsize(500, 760)
         self.root.configure(bg=self.BG)
 
         self.ui_queue: "queue.Queue[tuple]" = queue.Queue()
         self.server = HostServerController(self.ui_queue)
+        self.tunnel = CloudflareTunnelManager(self.ui_queue)
         self.monitors = list_monitors()
         self.ip_entries = get_all_local_ips()
         self.local_ip = self.ip_entries[0][0]
         self.ip_choice_var = tk.StringVar(value=self._format_ip_entry(self.ip_entries[0]))
         self.public_ip_var = tk.StringVar(value="Внешний IP: проверка…")
+        self.tunnel_url_var = tk.StringVar(value="Туннель выключен — нажмите кнопку ниже для доступа через 4G/5G")
 
         self.port_var = tk.StringVar(value="8765")
         self.password_var = tk.StringVar(value="")
@@ -734,7 +965,7 @@ class PulseDeckHostApp:
 
         tk.Label(
             conn_card,
-            text="Телефон и ПК должны быть в одном Wi-Fi (не на 4G/5G). Для интернета нужен VPN (Tailscale / Radmin).",
+            text="Дома: один Wi-Fi. Издалека (4G/5G): включите «Интернет-туннель (wss://)» ниже — без VPN и проброса портов.",
             font=("Segoe UI", 8),
             fg=self.MUTED,
             bg=self.CARD,
@@ -859,7 +1090,75 @@ class PulseDeckHostApp:
             pady=12,
             cursor="hand2",
         )
-        self.toggle_btn.pack(fill="x", padx=20, pady=(10, 8))
+        self.toggle_btn.pack(fill="x", padx=20, pady=(10, 6))
+
+        # Internet tunnel card (Cloudflare Quick Tunnel wss://)
+        tunnel_card = tk.Frame(
+            self.root,
+            bg=self.CARD,
+            highlightbackground=self.PURPLE,
+            highlightthickness=1,
+            padx=14,
+            pady=10,
+        )
+        tunnel_card.pack(fill="x", padx=20, pady=(0, 6))
+
+        tunnel_top = tk.Frame(tunnel_card, bg=self.CARD)
+        tunnel_top.pack(fill="x")
+
+        tk.Label(
+            tunnel_top,
+            text="ИНТЕРНЕТ-ДОСТУП ИЗДАЛЕКА (4G/5G • WSS://)",
+            font=("Consolas", 8, "bold"),
+            fg=self.PURPLE,
+            bg=self.CARD,
+        ).pack(side="left")
+
+        self.tunnel_btn = tk.Button(
+            tunnel_top,
+            text="Интернет-туннель (wss://)",
+            command=self._toggle_tunnel,
+            font=("Segoe UI", 9, "bold"),
+            bg=self.PURPLE,
+            fg=self.BG,
+            activebackground=self.CYAN,
+            activeforeground=self.BG,
+            relief="flat",
+            padx=12,
+            pady=5,
+            cursor="hand2",
+        )
+        self.tunnel_btn.pack(side="right")
+
+        tunnel_url_row = tk.Frame(tunnel_card, bg=self.CARD)
+        tunnel_url_row.pack(fill="x", pady=(8, 0))
+
+        self.tunnel_url_entry = tk.Entry(
+            tunnel_url_row,
+            textvariable=self.tunnel_url_var,
+            font=("Consolas", 9),
+            bg=self.BG,
+            fg=self.MUTED,
+            readonlybackground=self.BG,
+            relief="flat",
+            state="readonly",
+        )
+        self.tunnel_url_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
+
+        self.copy_tunnel_btn = tk.Button(
+            tunnel_url_row,
+            text="Копировать WSS",
+            command=self._copy_tunnel_url,
+            font=("Segoe UI", 9, "bold"),
+            bg=self.CARD_ALT,
+            fg=self.MUTED,
+            relief="flat",
+            padx=10,
+            pady=5,
+            state="disabled",
+            cursor="hand2",
+        )
+        self.copy_tunnel_btn.pack(side="right")
 
         # Log console
         log_card = tk.Frame(
@@ -937,8 +1236,72 @@ class PulseDeckHostApp:
             return 86, 1920
         return 68, 1280
 
+    def _toggle_tunnel(self):
+        if self.tunnel.running:
+            self.tunnel.stop()
+            self.tunnel_btn.config(text="Интернет-туннель (wss://)", bg=self.PURPLE, fg=self.BG)
+            self.tunnel_url_var.set("Туннель остановлен")
+            self.tunnel_url_entry.config(fg=self.MUTED)
+            self.copy_tunnel_btn.config(state="disabled", fg=self.MUTED)
+            self._append_log("Остановка интернет-туннеля…")
+            return
+
+        if not self.server.running:
+            messagebox.showinfo(
+                "Сначала запустите сервер",
+                "Нажмите «Запустить сервер», а затем включите интернет-туннель (wss://).",
+            )
+            return
+
+        port_text = self.port_var.get().strip()
+        if not port_text.isdigit() or not (1 <= int(port_text) <= 65535):
+            messagebox.showerror("Ошибка", "Порт должен быть числом от 1 до 65535.")
+            return
+
+        if not self.password_var.get():
+            proceed = messagebox.askyesno(
+                "Пароль / PIN не задан",
+                "Вы открываете доступ к ПК через интернет без пароля.\n"
+                "Рекомендуется сначала остановить сервер, задать пароль/PIN и запустить снова.\n\n"
+                "Всё равно включить туннель без пароля?",
+            )
+            if not proceed:
+                return
+
+        allow_download = False
+        if not self.tunnel.find_binary():
+            if not self.tunnel.download_url():
+                messagebox.showinfo(
+                    "Нужен cloudflared",
+                    "Установите cloudflared вручную (например: brew install cloudflared) и повторите.",
+                )
+                return
+            allow_download = messagebox.askyesno(
+                "Загрузка cloudflared",
+                "Для интернет-туннеля нужен бесплатный официальный компонент Cloudflare (cloudflared).\n\n"
+                "Скачать его автоматически сейчас?",
+            )
+            if not allow_download:
+                return
+
+        self.tunnel_btn.config(text="■  Остановить туннель", bg=self.ERROR, fg=self.TEXT)
+        self.tunnel_url_var.set("Подключение к Cloudflare Tunnel…")
+        self.tunnel_url_entry.config(fg=self.CYAN)
+        self.copy_tunnel_btn.config(state="disabled", fg=self.MUTED)
+        self.tunnel.start(int(port_text), allow_download=allow_download)
+
+    def _copy_tunnel_url(self):
+        url = self.tunnel.current_url
+        if not url:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(url)
+        self._append_log(f"WSS-ссылка скопирована: {url}")
+
     def _toggle_server(self):
         if self.server.running:
+            if self.tunnel.running:
+                self.tunnel.stop()
             self.server.stop()
             self._append_log("Остановка сервера…")
             return
@@ -997,6 +1360,20 @@ class PulseDeckHostApp:
                         self.public_ip_var.set(f"Внешний IP (интернет): {payload}")
                     else:
                         self.public_ip_var.set("Внешний IP: офлайн / недоступен")
+                elif kind == "tunnel_status":
+                    self.tunnel_url_var.set(str(payload))
+                    self.tunnel_url_entry.config(fg=self.CYAN)
+                elif kind == "tunnel_url":
+                    url = str(payload)
+                    self.tunnel_url_var.set(url)
+                    self.tunnel_url_entry.config(fg=self.LIME)
+                    self.copy_tunnel_btn.config(state="normal", fg=self.CYAN)
+                elif kind == "tunnel_stopped":
+                    self.tunnel_btn.config(text="Интернет-туннель (wss://)", bg=self.PURPLE, fg=self.BG)
+                    self.copy_tunnel_btn.config(state="disabled", fg=self.MUTED)
+                    if not self.tunnel.running:
+                        self.tunnel_url_var.set("Туннель выключен — нажмите кнопку выше для доступа через 4G/5G")
+                        self.tunnel_url_entry.config(fg=self.MUTED)
                 elif kind == "log":
                     self._append_log(str(payload))
                 elif kind == "error":
@@ -1007,6 +1384,7 @@ class PulseDeckHostApp:
         self.root.after(120, self._poll_queue)
 
     def _on_close(self):
+        self.tunnel.stop()
         self.server.stop()
         reset_all_inputs()
         self.root.destroy()

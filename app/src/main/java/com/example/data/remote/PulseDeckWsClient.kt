@@ -56,9 +56,9 @@ class PulseDeckWsClient(
 
     private val wsClient: OkHttpClient by lazy {
         baseClient.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .build()
     }
 
@@ -71,19 +71,24 @@ class PulseDeckWsClient(
         measuredLatencyMs.set(-1)
         lastFpsTickMs.set(System.currentTimeMillis())
 
-        val (cleanHost, parsedPort) = NetworkValidators.sanitizeHostAndPort(profile.ipAddress, profile.port)
-        val effectivePort = parsedPort ?: profile.port
+        val parsed = NetworkValidators.parseEndpoint(profile.ipAddress, profile.port, profile.useTls)
+        val cleanHost = parsed.host
+        val effectivePort = parsed.port ?: if (parsed.useTls) 443 else profile.port
+        val useTls = parsed.useTls || effectivePort == 443
 
         if (cleanHost.equals("127.0.0.1", ignoreCase = true) || cleanHost.equals("localhost", ignoreCase = true)) {
             _state.value = RemoteSessionState.Error(
                 title = "Указан локальный адрес телефона",
-                message = "Адрес $cleanHost указывает на сам телефон, а не на ПК.\n\nОткройте PulseDeckHost.exe на компьютере и введите его реальный Wi-Fi / Ethernet IP (например, 192.168.1.42)."
+                message = "Адрес $cleanHost указывает на сам телефон, а не на ПК.\n\nОткройте PulseDeckHost.exe на компьютере и введите его Wi-Fi IP или ссылку wss:// для интернета."
             )
             return
         }
 
-        val endpoint = "ws://$cleanHost:$effectivePort/stream"
-        _state.value = RemoteSessionState.Connecting("$cleanHost:$effectivePort")
+        val scheme = if (useTls) "wss" else "ws"
+        val portSuffix = if (useTls && effectivePort == 443) "" else ":$effectivePort"
+        val endpoint = "$scheme://$cleanHost$portSuffix/stream"
+        val targetLabel = if (useTls && effectivePort == 443) cleanHost else "$cleanHost:$effectivePort"
+        _state.value = RemoteSessionState.Connecting(targetLabel)
 
         val request = Request.Builder()
             .url(endpoint)
@@ -92,7 +97,9 @@ class PulseDeckWsClient(
         val quality = profile.qualityEnum
         webSocket = wsClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                _state.value = RemoteSessionState.Authenticating("PulseDeck WebSocket")
+                _state.value = RemoteSessionState.Authenticating(
+                    if (useTls) "Интернет TLS (wss://)" else "PulseDeck WebSocket"
+                )
                 val hello = JSONObject().apply {
                     put("type", "hello")
                     put("password", profile.password)
@@ -130,15 +137,17 @@ class PulseDeckWsClient(
                 stopHeartbeat()
                 if (!closedByClient) {
                     val friendly = when {
+                        t is java.net.UnknownHostException || t.message?.contains("Unable to resolve host", ignoreCase = true) == true ->
+                            "Адрес $cleanHost не найден.\n\nЕсли это ссылка Cloudflare Tunnel (trycloudflare.com), убедитесь, что туннель на ПК включён — при перезапуске ссылка обновляется."
                         t.message?.contains("refused", ignoreCase = true) == true ->
-                            "ПК отклонил подключение на порту $effectivePort.\n\n1. Убедитесь, что в PulseDeckHost.exe нажато «Запустить сервер».\n2. Проверьте, что вы ввели IP компьютера, а НЕ IP телефона.\n3. Нажмите в программе на ПК «Открыть порт в Брандмауэре»."
+                            "ПК отклонил подключение на порту $effectivePort.\n\n1. Убедитесь, что в PulseDeckHost.exe нажато «Запустить сервер».\n2. Нажмите на ПК «Открыть порт в Брандмауэре».\n3. Для интернета включите «Интернет-туннель (wss://)»."
                         t.message?.contains("timed out", ignoreCase = true) == true ->
-                            "Таймаут подключения к $cleanHost:$effectivePort.\n\n1. Телефон и ПК должны быть в ОДНОЙ Wi-Fi сети (отключите мобильный интернет 4G/5G).\n2. На ПК нажмите «Открыть порт в Брандмауэре».\n3. Для игры через интернет используйте VPN (Tailscale / Radmin / ZeroTier)."
+                            "Таймаут подключения к $targetLabel.\n\n• Дома: телефон и ПК должны быть в одном Wi-Fi.\n• Далеко от дома: включите «Интернет-туннель» в PulseDeckHost.exe и вставьте wss:// ссылку."
                         t.message?.contains("No route", ignoreCase = true) == true ||
                             t.message?.contains("ENETUNREACH", ignoreCase = true) == true ->
-                            "ПК недоступен из текущей сети.\n\nПодключите телефон к тому же Wi-Fi роутеру, что и компьютер, или используйте VPN (Tailscale / ZeroTier)."
+                            "ПК недоступен из текущей сети.\n\nДля подключения через 4G/5G или другой Wi-Fi используйте wss:// интернет-туннель из PulseDeckHost.exe."
                         else ->
-                            t.localizedMessage ?: "Не удалось подключиться к $cleanHost:$effectivePort."
+                            t.localizedMessage ?: "Не удалось подключиться к $targetLabel."
                     }
                     _state.value = RemoteSessionState.Error(
                         title = "Нет соединения с ПК",

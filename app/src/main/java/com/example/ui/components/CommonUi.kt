@@ -176,6 +176,7 @@ fun AddEditPcDialog(
     var defaultMode by remember { mutableStateOf(initial?.defaultModeEnum ?: ControlMode.GAMEPAD) }
     var quality by remember { mutableStateOf(initial?.qualityEnum ?: StreamQuality.BALANCED) }
     var targetFps by remember { mutableIntStateOf(initial?.targetFps ?: 60) }
+    var useTls by remember { mutableStateOf(initial?.useTls ?: false) }
     var selectedPresetId by remember {
         mutableStateOf(initial?.presetId ?: presets.firstOrNull()?.id ?: 1L)
     }
@@ -282,19 +283,22 @@ fun AddEditPcDialog(
                     OutlinedTextField(
                         value = ip,
                         onValueChange = { raw ->
-                            val (cleanHost, parsedPort) = NetworkValidators.sanitizeHostAndPort(raw)
-                            ip = cleanHost
-                            if (parsedPort != null) {
-                                port = parsedPort.toString()
+                            val parsed = NetworkValidators.parseEndpoint(raw, port.toIntOrNull(), useTls)
+                            ip = parsed.host
+                            if (parsed.port != null) {
+                                port = parsed.port.toString()
                                 portError = null
+                            }
+                            if (parsed.useTls != useTls) {
+                                useTls = parsed.useTls
                             }
                             ipError = null
                         },
                         label = { Text(stringResource(R.string.field_ip_address)) },
-                        placeholder = { Text("192.168.1.42") },
+                        placeholder = { Text("192.168.1.42 или wss://...") },
                         isError = ipError != null,
                         supportingText = {
-                            Text(ipError ?: "IP компьютера из PulseDeckHost.exe (не IP телефона)")
+                            Text(ipError ?: "IP компьютера или ссылка wss:// из PulseDeckHost.exe")
                         },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.labelMedium,
@@ -321,6 +325,32 @@ fun AddEditPcDialog(
                         modifier = Modifier
                             .weight(1f)
                             .testTag("pc_port_input")
+                    )
+                }
+
+                if (protocol == RemoteProtocol.PULSEDECK_WS) {
+                    FilterChip(
+                        selected = useTls,
+                        onClick = {
+                            val next = !useTls
+                            useTls = next
+                            if (next && port == RemoteProtocol.PULSEDECK_WS.defaultPort.toString()) {
+                                port = "443"
+                            } else if (!next && port == "443") {
+                                port = RemoteProtocol.PULSEDECK_WS.defaultPort.toString()
+                            }
+                        },
+                        label = {
+                            Text(
+                                if (useTls) "Интернет-режим: wss:// (TLS включён)"
+                                else "Включить интернет-режим wss:// (TLS)"
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.tertiary
+                        ),
+                        modifier = Modifier.testTag("toggle_tls_chip")
                     )
                 }
 
@@ -480,7 +510,8 @@ fun AddEditPcDialog(
                                 targetFps = targetFps,
                                 presetId = selectedPresetId,
                                 lastConnectedAt = initial?.lastConnectedAt ?: 0L,
-                                lastLatencyMs = initial?.lastLatencyMs ?: -1
+                                lastLatencyMs = initial?.lastLatencyMs ?: -1,
+                                useTls = useTls && protocol == RemoteProtocol.PULSEDECK_WS
                             )
                         )
                     }

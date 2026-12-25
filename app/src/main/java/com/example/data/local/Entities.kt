@@ -50,7 +50,8 @@ data class PcProfileEntity(
     val targetFps: Int = 60,
     val presetId: Long = 1L,
     val lastConnectedAt: Long = 0L,
-    val lastLatencyMs: Int = -1
+    val lastLatencyMs: Int = -1,
+    val useTls: Boolean = false
 ) {
     val protocolEnum: RemoteProtocol
         get() = runCatching { RemoteProtocol.valueOf(protocol) }.getOrDefault(RemoteProtocol.PULSEDECK_WS)
@@ -60,6 +61,9 @@ data class PcProfileEntity(
 
     val qualityEnum: StreamQuality
         get() = runCatching { StreamQuality.valueOf(targetQuality) }.getOrDefault(StreamQuality.BALANCED)
+
+    val displayAddress: String
+        get() = if (useTls && port == 443) ipAddress else "$ipAddress:$port"
 }
 
 @Entity(tableName = "control_presets")

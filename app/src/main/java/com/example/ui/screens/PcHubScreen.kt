@@ -550,9 +550,9 @@ private fun PcProfileCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${profile.ipAddress}:${profile.port}",
+                            text = profile.displayAddress,
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (profile.useTls) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -572,9 +572,11 @@ private fun PcProfileCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 MetaChip(text = profile.protocolEnum.displayName)
+                if (profile.useTls) {
+                    MetaChip(text = "WSS")
+                }
                 MetaChip(text = profile.defaultModeEnum.displayName)
                 MetaChip(text = "${profile.targetFps} FPS")
-                MetaChip(text = profile.qualityEnum.displayName)
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
