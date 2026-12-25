@@ -175,7 +175,7 @@ fun AddEditPcDialog(
     var mac by remember { mutableStateOf(initial?.macAddress ?: "") }
     var defaultMode by remember { mutableStateOf(initial?.defaultModeEnum ?: ControlMode.GAMEPAD) }
     var quality by remember { mutableStateOf(initial?.qualityEnum ?: StreamQuality.BALANCED) }
-    var targetFps by remember { mutableIntStateOf(initial?.targetFps ?: 60) }
+    var targetFps by remember { mutableIntStateOf(initial?.targetFps ?: 120) }
     var useTls by remember { mutableStateOf(initial?.useTls ?: false) }
     var selectedPresetId by remember {
         mutableStateOf(initial?.presetId ?: presets.firstOrNull()?.id ?: 1L)
@@ -436,13 +436,16 @@ fun AddEditPcDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(30, 60).forEach { fps ->
+                    listOf(30, 60, 90, 120).forEach { fps ->
                         FilterChip(
                             selected = targetFps == fps,
                             onClick = { targetFps = fps },
-                            label = { Text("$fps FPS") },
+                            label = { Text("$fps FPS", maxLines = 1) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
                                 selectedLabelColor = MaterialTheme.colorScheme.tertiary

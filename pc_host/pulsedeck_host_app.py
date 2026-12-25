@@ -91,6 +91,7 @@ import re
 import shutil
 import subprocess
 import urllib.request
+import zlib
 
 # Нативная DPI-осознанность на Windows, чтобы координаты мыши совпадали при 125%/150%/200% масштабе
 _IS_WIN = sys.platform.startswith("win")
@@ -532,6 +533,15 @@ class HostServerController:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         self._stop_event = asyncio.Event()
+        timer_set = False
+        if _IS_WIN:
+            try:
+                import ctypes as _ct
+
+                _ct.windll.winmm.timeBeginPeriod(1)
+                timer_set = True
+            except Exception:
+                pass
         try:
             self._loop.run_until_complete(
                 self._serve(port, password, monitor_idx, quality, max_width, fps)
@@ -541,6 +551,13 @@ class HostServerController:
         except Exception as exc:
             self._emit("error", f"Ошибка сервера: {exc}")
         finally:
+            if timer_set:
+                try:
+                    import ctypes as _ct
+
+                    _ct.windll.winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
             reset_all_inputs()
             self.running = False
             self._emit("stopped", None)
@@ -589,18 +606,30 @@ class HostServerController:
             mouse_logged = False
             loop = asyncio.get_running_loop()
             frame_ready = asyncio.Event()
+            ack_state = {"enabled": False, "in_flight": 0}
+            ack_event = asyncio.Event()
+            ack_event.set()
+
+            def _notify_loop(ev: asyncio.Event):
+                if not session_stop.is_set() and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(ev.set)
+                    except RuntimeError:
+                        pass
 
             def capture_worker():
-                """Отдельный поток захвата и быстрого JPEG-сжатия с отбрасыванием устаревших кадров."""
+                """Поток захвата: zero-copy, пропуск статичных кадров, чёткий JPEG 4:4:4/4:2:2 и до 120 FPS."""
                 buf = io.BytesIO()
                 seq = 0
+                last_sig = None
+                last_emit_time = 0.0
                 try:
                     with mss.mss() as sct:
                         idx = monitor_idx if 1 <= monitor_idx < len(sct.monitors) else 1
                         mon = sct.monitors[idx]
                         while not session_stop.is_set() and not self._stop_event.is_set():
                             if not authed:
-                                time.sleep(0.03)
+                                time.sleep(0.02)
                                 continue
                             t0 = time.monotonic()
                             q = cfg["quality"]
@@ -608,13 +637,24 @@ class HostServerController:
                             fps_target = cfg["fps"]
 
                             shot = sct.grab(mon)
-                            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                            # Быстрая проверка изменений экрана — не забиваем канал одинаковыми кадрами
+                            sig = zlib.crc32(shot.raw[::509])
+                            if sig == last_sig and (t0 - last_emit_time) < 0.45:
+                                delay = max(0.001, (1.0 / max(15, fps_target)) - (time.monotonic() - t0))
+                                time.sleep(delay)
+                                continue
+                            last_sig = sig
+
+                            img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
                             if img.width > mw_target:
                                 nh = max(2, int(img.height * (mw_target / img.width)))
                                 try:
                                     img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR, reducing_gap=2.0)
                                 except TypeError:
                                     img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR)
+
+                            # 4:4:4 для чёткого текста на высоком качестве, 4:2:2 для скорости без мыла
+                            chroma = 0 if q >= 72 else 1
                             buf.seek(0)
                             buf.truncate()
                             img.save(
@@ -622,17 +662,18 @@ class HostServerController:
                                 format="JPEG",
                                 quality=q,
                                 optimize=False,
-                                subsampling=2,
+                                subsampling=chroma,
                             )
                             data = buf.getvalue()
                             seq += 1
+                            last_emit_time = t0
                             with frame_lock:
                                 latest_frame["bytes"] = data
                                 latest_frame["seq"] = seq
-                            loop.call_soon_threadsafe(frame_ready.set)
+                            _notify_loop(frame_ready)
 
-                            delay = max(0.0, (1.0 / max(10, fps_target)) - (time.monotonic() - t0))
-                            if delay > 0.001:
+                            delay = (1.0 / max(15, fps_target)) - (time.monotonic() - t0)
+                            if delay > 0.0015:
                                 time.sleep(delay)
                 except Exception as exc:
                     if not session_stop.is_set():
@@ -661,7 +702,14 @@ class HostServerController:
                             continue
                         msg = json.loads(raw)
                         t = msg.get("type")
-                        if t == "hello":
+                        if t == "ack":
+                            ack_state["enabled"] = True
+                            if ack_state["in_flight"] > 0:
+                                ack_state["in_flight"] -= 1
+                            ack_event.set()
+                        elif t == "ping":
+                            await ws.send(json.dumps({"type": "pong", "ts": msg.get("ts", 0)}))
+                        elif t == "hello":
                             if password and msg.get("password", "") != password:
                                 await ws.send(
                                     json.dumps(
@@ -683,23 +731,21 @@ class HostServerController:
                                         }
                                     )
                                 )
-                            cfg["quality"] = max(25, min(92, int(msg.get("quality", cfg["quality"]))))
-                            cfg["max_width"] = max(480, min(3840, int(msg.get("max_width", cfg["max_width"]))))
-                            cfg["fps"] = max(10, min(60, int(msg.get("fps", cfg["fps"]))))
+                            cfg["quality"] = max(40, min(95, int(msg.get("quality", cfg["quality"]))))
+                            cfg["max_width"] = max(640, min(3840, int(msg.get("max_width", cfg["max_width"]))))
+                            cfg["fps"] = max(15, min(120, int(msg.get("fps", cfg["fps"]))))
                             self._emit(
                                 "log",
                                 f"Клиент {client_ip} готов: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS",
                             )
                         elif t == "config":
-                            cfg["quality"] = max(25, min(92, int(msg.get("quality", cfg["quality"]))))
-                            cfg["max_width"] = max(480, min(3840, int(msg.get("max_width", cfg["max_width"]))))
-                            cfg["fps"] = max(10, min(60, int(msg.get("fps", cfg["fps"]))))
+                            cfg["quality"] = max(40, min(95, int(msg.get("quality", cfg["quality"]))))
+                            cfg["max_width"] = max(640, min(3840, int(msg.get("max_width", cfg["max_width"]))))
+                            cfg["fps"] = max(15, min(120, int(msg.get("fps", cfg["fps"]))))
                             self._emit(
                                 "log",
                                 f"Поток обновлён: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS",
                             )
-                        elif t == "ping":
-                            await ws.send(json.dumps({"type": "pong", "ts": msg.get("ts", 0)}))
                         elif authed:
                             if not mouse_logged and t in ("mouse_abs", "mouse_rel", "mouse_btn", "mouse_click"):
                                 mouse_logged = True
@@ -716,7 +762,16 @@ class HostServerController:
                     last_sent_seq = 0
                     frame_count = 0
                     fps_t0 = time.monotonic()
+                    max_in_flight = 2
                     while not self._stop_event.is_set() and not session_stop.is_set():
+                        # Не переполняем сетевую очередь: максимум 2 неподтверждённых кадра
+                        if ack_state["enabled"] and ack_state["in_flight"] >= max_in_flight:
+                            ack_event.clear()
+                            try:
+                                await asyncio.wait_for(ack_event.wait(), timeout=0.12)
+                            except asyncio.TimeoutError:
+                                ack_state["in_flight"] = 0
+                            continue
                         try:
                             await asyncio.wait_for(frame_ready.wait(), timeout=0.5)
                         except asyncio.TimeoutError:
@@ -728,6 +783,8 @@ class HostServerController:
                         if not data or seq == last_sent_seq:
                             continue
                         last_sent_seq = seq
+                        if ack_state["enabled"]:
+                            ack_state["in_flight"] += 1
                         await ws.send(data)
 
                         frame_count += 1
@@ -1030,8 +1087,8 @@ class PulseDeckHostApp:
         self.port_var = tk.StringVar(value="8765")
         self.password_var = tk.StringVar(value="")
         self.monitor_var = tk.StringVar(value=self.monitors[0][1])
-        self.quality_var = tk.StringVar(value="Баланс (1280px, Q68)")
-        self.fps_var = tk.StringVar(value="60")
+        self.quality_var = tk.StringVar(value="Баланс (1600px, Q74 — чёткий)")
+        self.fps_var = tk.StringVar(value="120")
         self.status_var = tk.StringVar(value="ОСТАНОВЛЕН")
         self.clients_var = tk.StringVar(value="0")
         self.actual_fps_var = tk.StringVar(value="0 FPS")
@@ -1299,7 +1356,7 @@ class PulseDeckHostApp:
         self.fps_combo = ttk.Combobox(
             grid,
             textvariable=self.fps_var,
-            values=["30", "45", "60"],
+            values=["30", "60", "90", "120"],
             state="readonly",
         )
         self.fps_combo.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=(3, 10), ipady=3)
@@ -1311,10 +1368,10 @@ class PulseDeckHostApp:
             grid,
             textvariable=self.quality_var,
             values=[
-                "Турбо (800px, Q38) — макс. FPS",
-                "Экономия (960px, Q45)",
-                "Баланс (1280px, Q62)",
-                "Ультра (1920px, Q82)",
+                "Турбо (1280px, Q62 — HD быстро)",
+                "Экономия (1080px, Q55)",
+                "Баланс (1600px, Q74 — чёткий)",
+                "Ультра (1920px, Q88 — макс. чёткость)",
             ],
             state="readonly",
         )
@@ -1475,12 +1532,12 @@ class PulseDeckHostApp:
     def _parse_quality(self):
         val = self.quality_var.get()
         if "Турбо" in val:
-            return 38, 800
+            return 62, 1280
         if "Экономия" in val:
-            return 45, 960
+            return 55, 1080
         if "Ультра" in val:
-            return 82, 1920
-        return 62, 1280
+            return 88, 1920
+        return 74, 1600
 
     def _toggle_tunnel(self):
         if self.tunnel.running:

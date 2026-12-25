@@ -21,10 +21,10 @@ enum class StreamQuality(
     val jpegQuality: Int,
     val maxWidth: Int
 ) {
-    TURBO("Турбо", 38, 800),
-    ECO("Экономия", 45, 960),
-    BALANCED("Баланс", 62, 1280),
-    ULTRA("Ультра", 82, 1920)
+    TURBO("Турбо", 62, 1280),
+    ECO("Экономия", 55, 1080),
+    BALANCED("Чёткий", 74, 1600),
+    ULTRA("Ультра", 88, 1920)
 }
 
 enum class MouseMode(val displayName: String) {
@@ -49,7 +49,7 @@ data class PcProfileEntity(
     val password: String = "",
     val defaultControlMode: String = ControlMode.GAMEPAD.name,
     val targetQuality: String = StreamQuality.BALANCED.name,
-    val targetFps: Int = 60,
+    val targetFps: Int = 120,
     val presetId: Long = 1L,
     val lastConnectedAt: Long = 0L,
     val lastLatencyMs: Int = -1,

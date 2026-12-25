@@ -103,12 +103,30 @@ class MainActivity : ComponentActivity() {
         if (active) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // Просим экран работать на максимальной частоте (90/120 Гц), если поддерживается
+            runCatching {
+                val activeDisplay = window.decorView.display ?: return@runCatching
+                val bestMode = activeDisplay.supportedModes
+                    .filter { it.physicalWidth == activeDisplay.mode.physicalWidth && it.physicalHeight == activeDisplay.mode.physicalHeight }
+                    .maxByOrNull { it.refreshRate }
+                    ?: activeDisplay.supportedModes.maxByOrNull { it.refreshRate }
+                if (bestMode != null) {
+                    val attrs = window.attributes
+                    attrs.preferredDisplayModeId = bestMode.modeId
+                    window.attributes = attrs
+                }
+            }
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            runCatching {
+                val attrs = window.attributes
+                attrs.preferredDisplayModeId = 0
+                window.attributes = attrs
+            }
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
     }

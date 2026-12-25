@@ -134,6 +134,7 @@ class PulseDeckWsClient(
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
                 latestFrameBytes.set(bytes.toByteArray())
                 frameSignal.trySend(Unit)
+                ws.send("""{"type":"ack"}""")
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
@@ -186,7 +187,7 @@ class PulseDeckWsClient(
                     put("ts", now)
                 }
                 ws.send(ping.toString())
-                delay(1500)
+                delay(1000)
             }
         }
     }
@@ -257,7 +258,7 @@ class PulseDeckWsClient(
         try {
             val reusable = bitmapRing[bitmapRingIdx]
             val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.RGB_565
+                inPreferredConfig = Bitmap.Config.ARGB_8888
                 inMutable = true
                 if (reusable != null && !reusable.isRecycled) {
                     inBitmap = reusable
@@ -268,7 +269,7 @@ class PulseDeckWsClient(
                 BitmapFactory.decodeByteArray(data, 0, data.size, opts)
             } catch (_: IllegalArgumentException) {
                 val fallbackOpts = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.RGB_565
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
                     inMutable = true
                 }
                 BitmapFactory.decodeByteArray(data, 0, data.size, fallbackOpts)

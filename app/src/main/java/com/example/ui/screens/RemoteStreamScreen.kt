@@ -57,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -166,6 +167,7 @@ fun RemoteStreamScreen(
                         bitmap = s.frame.asImageBitmap(),
                         contentDescription = stringResource(R.string.cd_remote_frame),
                         contentScale = contentScale,
+                        filterQuality = FilterQuality.High,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -505,7 +507,7 @@ fun RemoteStreamScreen(
                                             )
                                         )
                                     }
-                                    listOf(30, 45, 60).forEach { fps ->
+                                    listOf(30, 60, 90, 120).forEach { fps ->
                                         FilterChip(
                                             selected = state.targetFps == fps,
                                             onClick = { onFpsChange(fps) },

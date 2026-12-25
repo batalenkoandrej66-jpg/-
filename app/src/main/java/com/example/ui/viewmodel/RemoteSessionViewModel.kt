@@ -224,7 +224,7 @@ class RemoteSessionViewModel(
     }
 
     fun updateTargetFps(fps: Int) {
-        val clamped = fps.coerceIn(15, 60)
+        val clamped = fps.coerceIn(15, 120)
         _uiState.update { it.copy(targetFps = clamped) }
         val q = _uiState.value.quality
         activeClient?.sendInput(RemoteInputEvent.ConfigUpdate(q.jpegQuality, q.maxWidth, clamped))
