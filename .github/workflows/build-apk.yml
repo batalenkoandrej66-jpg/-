@@ -2,8 +2,11 @@ name: Build PulseDeck (Android APK + PC Host EXE)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ '**' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android-apk:
@@ -22,8 +25,10 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses || true
+      - name: Accept Android SDK licenses and install platform tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-37" || true
 
       - name: Ensure debug.keystore exists
         run: |
@@ -45,11 +50,14 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Upload PulseDeck Android APK
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk PulseDeck.apk
+
+      - name: Upload PulseDeck.apk artifact
         uses: actions/upload-artifact@v4
         with:
           name: PulseDeck-Android-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: PulseDeck.apk
           retention-days: 30
 
   build-windows-host:
@@ -73,9 +81,42 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --windowed --name "PulseDeckHost" pc_host/pulsedeck_host_app.py
 
-      - name: Upload PulseDeckHost.exe
+      - name: Upload PulseDeckHost.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: PulseDeck-PC-Host-EXE
           path: dist/PulseDeckHost.exe
           retention-days: 30
+
+  publish-release:
+    name: Publish direct download Release
+    needs: [ build-android-apk, build-windows-host ]
+    if: always() && (needs.build-android-apk.result == 'success' || needs.build-windows-host.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android APK artifact
+        if: needs.build-android-apk.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: PulseDeck-Android-APK
+          path: release-files
+
+      - name: Download Windows EXE artifact
+        if: needs.build-windows-host.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: PulseDeck-PC-Host-EXE
+          path: release-files
+
+      - name: Create or update Latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: PulseDeck (APK + PC Host EXE)
+          body: |
+            Готовые файлы для установки:
+            - **PulseDeck.apk** — приложение для Android (скачайте и установите на телефон).
+            - **PulseDeckHost.exe** — приложение-хост для Windows (запустите на ПК и введите IP в телефоне).
+          files: release-files/*
+          prerelease: false
+          make_latest: "true"
