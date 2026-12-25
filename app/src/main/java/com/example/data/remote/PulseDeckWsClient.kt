@@ -1,7 +1,11 @@
 package com.example.data.remote
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.Base64
 import com.example.data.local.PcProfileEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -10,8 +14,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -23,18 +30,26 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class PulseDeckWsClient(
-    private val baseClient: OkHttpClient
+    private val baseClient: OkHttpClient,
+    private val appContext: Context? = null
 ) : RemoteClient {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow<RemoteSessionState>(RemoteSessionState.Disconnected)
     override val state: StateFlow<RemoteSessionState> = _state.asStateFlow()
+
+    private val _events = MutableSharedFlow<RemoteSessionEvent>(extraBufferCapacity = 64)
+    override val events: Flow<RemoteSessionEvent> = _events.asSharedFlow()
+
+    private val audioPlayer = PcAudioPlayer()
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -48,12 +63,19 @@ class PulseDeckWsClient(
     private var currentFrame: Bitmap? = null
     @Volatile
     private var closedByClient: Boolean = false
+    @Volatile
+    private var activeNetworkLabel: String = "Wi-Fi"
 
     private val frameCounter = AtomicInteger(0)
+    private val bytesReceivedInWindow = AtomicLong(0L)
     private val lastFpsTickMs = AtomicLong(0L)
     private val measuredFps = AtomicInteger(0)
     private val measuredLatencyMs = AtomicInteger(-1)
+    private val measuredDecodeMs = AtomicInteger(0)
+    @Volatile
+    private var measuredBitrateMbps: Float = 0f
     private val pendingPingSentAt = AtomicLong(0L)
+
     private var heartbeatJob: Job? = null
     private var decoderJob: Job? = null
     private val latestFrameBytes = AtomicReference<ByteArray?>(null)
@@ -65,16 +87,36 @@ class PulseDeckWsClient(
     private var lastMouseAbsSentMs = 0L
     @Volatile
     private var lastMouseRelSentMs = 0L
-    private var pendingRelLock = Any()
+    private val pendingRelLock = Any()
     private var pendingRelDx = 0f
     private var pendingRelDy = 0f
+
+    // Буфер входящего файла с ПК
+    private var dlFileName: String = ""
+    private var dlExpectedSize: Long = 0L
+    private var dlBuffer: ByteArrayOutputStream? = null
 
     private val wsClient: OkHttpClient by lazy {
         baseClient.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .build()
+    }
+
+    private fun detectNetworkLabel(useTls: Boolean): String {
+        val ctx = appContext ?: return if (useTls) "WSS" else "Wi-Fi"
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        return when {
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ->
+                if (useTls) "Wi-Fi • WSS" else "Wi-Fi"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true ->
+                if (useTls) "LAN • WSS" else "Ethernet"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ->
+                if (useTls) "4G/5G • WSS" else "4G/5G"
+            else -> if (useTls) "WSS" else "LAN"
+        }
     }
 
     override suspend fun connect(profile: PcProfileEntity) {
@@ -82,14 +124,18 @@ class PulseDeckWsClient(
         closedByClient = false
         serverName = profile.name
         frameCounter.set(0)
+        bytesReceivedInWindow.set(0L)
         measuredFps.set(0)
         measuredLatencyMs.set(-1)
+        measuredDecodeMs.set(0)
+        measuredBitrateMbps = 0f
         lastFpsTickMs.set(System.currentTimeMillis())
 
         val parsed = NetworkValidators.parseEndpoint(profile.ipAddress, profile.port, profile.useTls)
         val cleanHost = parsed.host
         val effectivePort = parsed.port ?: if (parsed.useTls) 443 else profile.port
         val useTls = parsed.useTls || effectivePort == 443
+        activeNetworkLabel = detectNetworkLabel(useTls)
 
         if (cleanHost.equals("127.0.0.1", ignoreCase = true) || cleanHost.equals("localhost", ignoreCase = true)) {
             _state.value = RemoteSessionState.Error(
@@ -120,7 +166,9 @@ class PulseDeckWsClient(
                     put("password", profile.password)
                     put("quality", quality.jpegQuality)
                     put("max_width", quality.maxWidth)
-                    put("fps", profile.targetFps)
+                    put("fps", profile.targetFps.coerceIn(15, 144))
+                    put("auto_quality", quality.isAuto)
+                    put("true_color", false)
                 }
                 ws.send(hello.toString())
                 startHeartbeat(ws)
@@ -132,7 +180,15 @@ class PulseDeckWsClient(
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                latestFrameBytes.set(bytes.toByteArray())
+                val arr = bytes.toByteArray()
+                if (arr.isEmpty()) return
+                bytesReceivedInWindow.addAndGet(arr.size.toLong())
+                // 0x02 = PCM-пакет звука с ПК, иначе JPEG-кадр видео
+                if (arr[0] == 0x02.toByte()) {
+                    audioPlayer.playPacket(arr)
+                    return
+                }
+                latestFrameBytes.set(arr)
                 frameSignal.trySend(Unit)
                 ws.send("""{"type":"ack"}""")
             }
@@ -222,13 +278,50 @@ class PulseDeckWsClient(
                     serverName = json.optString("host", serverName)
                     remoteWidth = json.optInt("width", remoteWidth).coerceAtLeast(1)
                     remoteHeight = json.optInt("height", remoteHeight).coerceAtLeast(1)
+                    val monitorIdx = json.optInt("monitor_idx", 1)
+                    val monitorsArr = json.optJSONArray("monitors")
+                    val monitors = buildList {
+                        if (monitorsArr != null) {
+                            for (i in 0 until monitorsArr.length()) {
+                                val m = monitorsArr.optJSONObject(i) ?: continue
+                                add(
+                                    RemoteMonitor(
+                                        index = m.optInt("index", i + 1),
+                                        name = m.optString("name", "Экран ${i + 1}"),
+                                        width = m.optInt("width", 1920),
+                                        height = m.optInt("height", 1080)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    val resArr = json.optJSONArray("resolutions")
+                    val resolutions = buildList {
+                        if (resArr != null) {
+                            for (i in 0 until resArr.length()) {
+                                val r = resArr.optJSONObject(i) ?: continue
+                                val w = r.optInt("width", 0)
+                                val h = r.optInt("height", 0)
+                                if (w > 0 && h > 0) {
+                                    add(RemoteResolution(w, h, r.optString("label", "$w × $h")))
+                                }
+                            }
+                        }
+                    }
+                    if (monitors.isNotEmpty() || resolutions.isNotEmpty()) {
+                        _events.tryEmit(RemoteSessionEvent.HostCapabilities(monitorIdx, monitors, resolutions))
+                    }
                     _state.value = RemoteSessionState.Streaming(
                         frame = currentFrame,
                         remoteWidth = remoteWidth,
                         remoteHeight = remoteHeight,
                         fps = measuredFps.get(),
                         latencyMs = measuredLatencyMs.get(),
-                        serverName = serverName
+                        serverName = serverName,
+                        bitrateMbps = measuredBitrateMbps,
+                        frameDecodeMs = measuredDecodeMs.get(),
+                        lossPercent = 0f,
+                        networkLabel = activeNetworkLabel
                     )
                 }
                 "pong" -> {
@@ -239,6 +332,111 @@ class PulseDeckWsClient(
                     if (cur is RemoteSessionState.Streaming) {
                         _state.value = cur.copy(latencyMs = rtt)
                     }
+                }
+                "clipboard_data" -> {
+                    _events.tryEmit(RemoteSessionEvent.ClipboardReceived(json.optString("text", "")))
+                }
+                "chat_msg" -> {
+                    val msgText = json.optString("text", "")
+                    if (msgText.isNotBlank()) {
+                        _events.tryEmit(
+                            RemoteSessionEvent.ChatReceived(
+                                ChatMessage(
+                                    id = UUID.randomUUID().toString(),
+                                    fromPhone = false,
+                                    text = msgText,
+                                    timestampMs = json.optLong("ts", System.currentTimeMillis())
+                                )
+                            )
+                        )
+                    }
+                }
+                "file_list_data" -> {
+                    val arr = json.optJSONArray("files")
+                    val files = buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val f = arr.optJSONObject(i) ?: continue
+                                add(
+                                    RemoteFileEntry(
+                                        name = f.optString("name", ""),
+                                        sizeBytes = f.optLong("size", 0L),
+                                        modifiedMs = f.optLong("mtime", 0L)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    _events.tryEmit(
+                        RemoteSessionEvent.FileListReceived(
+                            files = files,
+                            folder = json.optString("folder", "~/Downloads/PulseDeck")
+                        )
+                    )
+                }
+                "file_download_start" -> {
+                    dlFileName = json.optString("name", "file.bin")
+                    dlExpectedSize = json.optLong("size", 0L)
+                    dlBuffer = ByteArrayOutputStream()
+                    _events.tryEmit(
+                        RemoteSessionEvent.FileProgress(
+                            FileTransferProgress(dlFileName, isUpload = false, 0L, dlExpectedSize, active = true)
+                        )
+                    )
+                }
+                "file_download_chunk" -> {
+                    val b64 = json.optString("data", "")
+                    val buf = dlBuffer
+                    if (b64.isNotEmpty() && buf != null) {
+                        val decoded = Base64.decode(b64, Base64.DEFAULT)
+                        buf.write(decoded)
+                        _events.tryEmit(
+                            RemoteSessionEvent.FileProgress(
+                                FileTransferProgress(
+                                    fileName = dlFileName,
+                                    isUpload = false,
+                                    transferredBytes = buf.size().toLong(),
+                                    totalBytes = dlExpectedSize.coerceAtLeast(buf.size().toLong()),
+                                    active = true
+                                )
+                            )
+                        )
+                    }
+                }
+                "file_download_end" -> {
+                    val bytes = dlBuffer?.toByteArray()
+                    val fname = dlFileName.ifBlank { json.optString("name", "file.bin") }
+                    dlBuffer = null
+                    _events.tryEmit(
+                        RemoteSessionEvent.FileProgress(
+                            FileTransferProgress(fname, isUpload = false, bytes?.size?.toLong() ?: 0L, dlExpectedSize, active = false)
+                        )
+                    )
+                    if (bytes != null) {
+                        _events.tryEmit(RemoteSessionEvent.FileDownloadReady(fname, bytes))
+                    }
+                }
+                "audio_status" -> {
+                    _events.tryEmit(
+                        RemoteSessionEvent.AudioStatus(
+                            enabled = json.optBoolean("enabled", false),
+                            message = json.optString("message", "")
+                        )
+                    )
+                }
+                "privacy_status" -> {
+                    _events.tryEmit(RemoteSessionEvent.PrivacyStatus(json.optBoolean("enabled", false)))
+                }
+                "input_lock_status" -> {
+                    _events.tryEmit(RemoteSessionEvent.InputLockStatus(json.optBoolean("enabled", false)))
+                }
+                "system_notice" -> {
+                    _events.tryEmit(
+                        RemoteSessionEvent.SystemNotice(
+                            text = json.optString("text", ""),
+                            ok = json.optBoolean("ok", true)
+                        )
+                    )
                 }
                 "error" -> {
                     closedByClient = true
@@ -256,6 +454,7 @@ class PulseDeckWsClient(
     private fun handleVideoFrame(data: ByteArray) {
         if (data.isEmpty()) return
         try {
+            val decodeStart = System.nanoTime()
             val reusable = bitmapRing[bitmapRingIdx]
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -275,6 +474,9 @@ class PulseDeckWsClient(
                 BitmapFactory.decodeByteArray(data, 0, data.size, fallbackOpts)
             } ?: return
 
+            val decodeMs = ((System.nanoTime() - decodeStart) / 1_000_000L).toInt().coerceAtLeast(1)
+            measuredDecodeMs.set(decodeMs)
+
             bitmapRing[bitmapRingIdx] = bitmap
             bitmapRingIdx = (bitmapRingIdx + 1) % bitmapRing.size
             remoteWidth = bitmap.width
@@ -285,7 +487,10 @@ class PulseDeckWsClient(
             val now = System.currentTimeMillis()
             val elapsed = now - lastFpsTickMs.get()
             if (elapsed >= 1000L) {
+                val sec = elapsed.coerceAtLeast(1L) / 1000f
                 val fps = ((count * 1000L) / elapsed.coerceAtLeast(1L)).toInt()
+                val bytes = bytesReceivedInWindow.getAndSet(0L)
+                measuredBitrateMbps = (bytes * 8f) / (sec * 1_000_000f)
                 measuredFps.set(fps)
                 frameCounter.set(0)
                 lastFpsTickMs.set(now)
@@ -297,7 +502,11 @@ class PulseDeckWsClient(
                 remoteHeight = remoteHeight,
                 fps = measuredFps.get(),
                 latencyMs = measuredLatencyMs.get(),
-                serverName = serverName
+                serverName = serverName,
+                bitrateMbps = measuredBitrateMbps,
+                frameDecodeMs = decodeMs,
+                lossPercent = 0f,
+                networkLabel = activeNetworkLabel
             )
         } catch (_: OutOfMemoryError) {
             System.gc()
@@ -306,13 +515,66 @@ class PulseDeckWsClient(
         }
     }
 
+    fun uploadFile(fileName: String, bytes: ByteArray) {
+        val ws = webSocket ?: return
+        scope.launch {
+            runCatching {
+                val total = bytes.size.toLong()
+                ws.send(
+                    JSONObject().apply {
+                        put("type", "file_upload_start")
+                        put("name", fileName)
+                        put("size", total)
+                    }.toString()
+                )
+                val chunkSize = 48 * 1024
+                var offset = 0
+                while (offset < bytes.size && !closedByClient) {
+                    val end = minOf(offset + chunkSize, bytes.size)
+                    val chunk = bytes.copyOfRange(offset, end)
+                    val b64 = Base64.encodeToString(chunk, Base64.NO_WRAP)
+                    ws.send(
+                        JSONObject().apply {
+                            put("type", "file_upload_chunk")
+                            put("name", fileName)
+                            put("data", b64)
+                        }.toString()
+                    )
+                    offset = end
+                    _events.tryEmit(
+                        RemoteSessionEvent.FileProgress(
+                            FileTransferProgress(fileName, isUpload = true, offset.toLong(), total, active = true)
+                        )
+                    )
+                    delay(4)
+                }
+                ws.send(JSONObject().put("type", "file_upload_end").toString())
+                _events.tryEmit(
+                    RemoteSessionEvent.FileProgress(
+                        FileTransferProgress(fileName, isUpload = true, total, total, active = false)
+                    )
+                )
+            }.onFailure { err ->
+                _events.tryEmit(RemoteSessionEvent.SystemNotice("Ошибка отправки: ${err.localizedMessage}", ok = false))
+            }
+        }
+    }
+
+    fun setAudioVolume(volume: Float) {
+        audioPlayer.setVolume(volume)
+    }
+
+    fun setAudioMuted(muted: Boolean) {
+        audioPlayer.setMuted(muted)
+    }
+
     override fun sendInput(event: RemoteInputEvent) {
         val ws = webSocket ?: return
         val payload = JSONObject()
         when (event) {
             is RemoteInputEvent.MouseMoveAbsolute -> {
                 val now = System.currentTimeMillis()
-                if (now - lastMouseAbsSentMs < 18L) return
+                if (now - lastMouseAbsSentMs < 14L) return
                 lastMouseAbsSentMs = now
                 payload.put("type", "mouse_abs")
                 payload.put("x", event.normX.coerceIn(0f, 1f).toDouble())
@@ -325,7 +587,7 @@ class PulseDeckWsClient(
                 synchronized(pendingRelLock) {
                     pendingRelDx += event.dx
                     pendingRelDy += event.dy
-                    if (now - lastMouseRelSentMs < 14L) return
+                    if (now - lastMouseRelSentMs < 12L) return
                     lastMouseRelSentMs = now
                     sendDx = pendingRelDx
                     sendDy = pendingRelDy
@@ -381,11 +643,64 @@ class PulseDeckWsClient(
                 payload.put("type", "text")
                 payload.put("value", event.text)
             }
+            is RemoteInputEvent.TextUnicode -> {
+                payload.put("type", "text_unicode")
+                payload.put("value", event.text)
+            }
             is RemoteInputEvent.ConfigUpdate -> {
                 payload.put("type", "config")
                 payload.put("quality", event.jpegQuality)
                 payload.put("max_width", event.maxWidth)
-                payload.put("fps", event.targetFps)
+                payload.put("fps", event.targetFps.coerceIn(15, 144))
+                payload.put("true_color", event.trueColor)
+                payload.put("auto_quality", event.autoQuality)
+            }
+            is RemoteInputEvent.SwitchMonitor -> {
+                payload.put("type", "switch_monitor")
+                payload.put("index", event.index)
+            }
+            is RemoteInputEvent.SetResolution -> {
+                payload.put("type", "set_resolution")
+                payload.put("width", event.width)
+                payload.put("height", event.height)
+            }
+            RemoteInputEvent.RestoreResolution -> {
+                payload.put("type", "restore_resolution")
+            }
+            RemoteInputEvent.RequestClipboard -> {
+                payload.put("type", "clipboard_get")
+            }
+            is RemoteInputEvent.SendClipboard -> {
+                payload.put("type", "clipboard_set")
+                payload.put("text", event.text)
+            }
+            is RemoteInputEvent.SendChatMessage -> {
+                payload.put("type", "chat_msg")
+                payload.put("text", event.text)
+                payload.put("ts", System.currentTimeMillis())
+            }
+            RemoteInputEvent.RequestFileList -> {
+                payload.put("type", "file_list")
+            }
+            is RemoteInputEvent.RequestFileDownload -> {
+                payload.put("type", "file_download_request")
+                payload.put("name", event.fileName)
+            }
+            is RemoteInputEvent.ToggleAudio -> {
+                payload.put("type", "audio_toggle")
+                payload.put("enabled", event.enabled)
+            }
+            is RemoteInputEvent.TogglePrivacy -> {
+                payload.put("type", "privacy_toggle")
+                payload.put("enabled", event.enabled)
+            }
+            is RemoteInputEvent.ToggleInputLock -> {
+                payload.put("type", "input_lock_toggle")
+                payload.put("enabled", event.enabled)
+            }
+            is RemoteInputEvent.SystemCommand -> {
+                payload.put("type", "system_action")
+                payload.put("action", event.action.actionKey)
             }
             RemoteInputEvent.ResetAll -> {
                 payload.put("type", "reset_all")
@@ -423,6 +738,8 @@ class PulseDeckWsClient(
     private fun disconnectInternal() {
         stopHeartbeat()
         stopFrameDecoder()
+        audioPlayer.release()
+        dlBuffer = null
         runCatching {
             webSocket?.send(JSONObject().put("type", "reset_all").toString())
             webSocket?.close(1000, "client disconnect")

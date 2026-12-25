@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -15,18 +16,41 @@ import com.example.data.local.RemoteProtocol
 import com.example.data.local.ScaleMode
 import com.example.data.local.SessionLogEntity
 import com.example.data.local.StreamQuality
+import com.example.data.remote.ChatMessage
+import com.example.data.remote.FileTransferProgress
 import com.example.data.remote.PulseDeckWsClient
 import com.example.data.remote.RemoteClient
+import com.example.data.remote.RemoteFileEntry
 import com.example.data.remote.RemoteInputEvent
+import com.example.data.remote.RemoteMonitor
+import com.example.data.remote.RemoteResolution
+import com.example.data.remote.RemoteSessionEvent
 import com.example.data.remote.RemoteSessionState
+import com.example.data.remote.RemoteSystemAction
 import com.example.data.remote.VncRfbClient
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.util.UUID
+
+enum class ToolsDrawerTab(val label: String) {
+    DISPLAY("Экран"),
+    CONTROLS("Ввод"),
+    CHAT("Чат"),
+    FILES_PC("Файлы и ПК")
+}
+
+data class PendingDownloadFile(
+    val fileName: String,
+    val bytes: ByteArray
+)
 
 data class ActiveSessionUiState(
     val profile: PcProfileEntity? = null,
@@ -35,31 +59,62 @@ data class ActiveSessionUiState(
     val controlMode: ControlMode = ControlMode.GAMEPAD,
     val mouseMode: MouseMode = MouseMode.ABSOLUTE,
     val scaleMode: ScaleMode = ScaleMode.FIT,
-    val quality: StreamQuality = StreamQuality.BALANCED,
-    val targetFps: Int = 60,
-    val hudExpanded: Boolean = false,
+    val quality: StreamQuality = StreamQuality.BALANCED_1080P_HQ,
+    val customWidth: Int = 1920,
+    val customQuality: Int = 78,
+    val targetFps: Int = 120,
+    val trueColor: Boolean = false,
+    val adaptiveAntiOcclusion: Boolean = true,
+    val drawerOpen: Boolean = false,
+    val drawerTab: ToolsDrawerTab = ToolsDrawerTab.DISPLAY,
     val overlayOpacity: Float = 0.72f,
     val controlScale: Float = 1.0f,
     val mouseSensitivity: Float = 1.35f,
     val showShortcutsBar: Boolean = false,
     val customButtons: List<CustomButtonItem> = emptyList(),
-    val editLayoutMode: Boolean = false
+    val editLayoutMode: Boolean = false,
+    val zoomScale: Float = 1f,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val monitors: List<RemoteMonitor> = emptyList(),
+    val activeMonitorIdx: Int = 1,
+    val resolutions: List<RemoteResolution> = emptyList(),
+    val audioEnabled: Boolean = false,
+    val audioVolume: Float = 1f,
+    val privacyEnabled: Boolean = false,
+    val inputLocked: Boolean = false,
+    val clipboardText: String = "",
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val unreadChatCount: Int = 0,
+    val remoteFiles: List<RemoteFileEntry> = emptyList(),
+    val remoteFolder: String = "~/Downloads/PulseDeck",
+    val fileProgress: FileTransferProgress? = null,
+    val confirmSystemAction: RemoteSystemAction? = null,
+    val noticeText: String? = null
 )
 
 class RemoteSessionViewModel(
     private val repository: PulseDeckRepository,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val appContext: Context? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ActiveSessionUiState())
     val uiState: StateFlow<ActiveSessionUiState> = _uiState.asStateFlow()
 
+    private val _downloadReady = MutableSharedFlow<PendingDownloadFile>(extraBufferCapacity = 4)
+    val downloadReady: SharedFlow<PendingDownloadFile> = _downloadReady.asSharedFlow()
+
+    private val _clipboardToPhone = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val clipboardToPhone: SharedFlow<String> = _clipboardToPhone.asSharedFlow()
+
     private var activeClient: RemoteClient? = null
     private var stateCollectorJob: Job? = null
+    private var eventCollectorJob: Job? = null
     private var sessionStartedAt: Long = 0L
     private var connectedMarked: Boolean = false
-    private var latencySamples = mutableListOf<Int>()
-    private var fpsSamples = mutableListOf<Int>()
+    private val latencySamples = mutableListOf<Int>()
+    private val fpsSamples = mutableListOf<Int>()
 
     fun startSession(profile: PcProfileEntity) {
         stopActiveClient(recordLog = false)
@@ -75,6 +130,7 @@ class RemoteSessionViewModel(
             latencySamples.clear()
             fpsSamples.clear()
 
+            val q = profile.qualityEnum
             _uiState.value = ActiveSessionUiState(
                 profile = profile,
                 preset = preset,
@@ -82,19 +138,20 @@ class RemoteSessionViewModel(
                 controlMode = profile.defaultModeEnum,
                 mouseMode = preset.mouseModeEnum,
                 scaleMode = ScaleMode.FIT,
-                quality = profile.qualityEnum,
-                targetFps = profile.targetFps,
-                hudExpanded = false,
+                quality = q,
+                customWidth = q.maxWidth,
+                customQuality = q.jpegQuality,
+                targetFps = profile.targetFps.coerceIn(15, 144),
+                drawerOpen = false,
+                drawerTab = ToolsDrawerTab.DISPLAY,
                 overlayOpacity = preset.overlayOpacity,
                 controlScale = preset.controlScale,
                 mouseSensitivity = preset.mouseSensitivity,
-                showShortcutsBar = false,
-                customButtons = decodedButtons,
-                editLayoutMode = false
+                customButtons = decodedButtons
             )
 
             val client: RemoteClient = when (profile.protocolEnum) {
-                RemoteProtocol.PULSEDECK_WS -> PulseDeckWsClient(okHttpClient)
+                RemoteProtocol.PULSEDECK_WS -> PulseDeckWsClient(okHttpClient, appContext)
                 RemoteProtocol.VNC_RFB -> VncRfbClient()
             }
             activeClient = client
@@ -113,8 +170,70 @@ class RemoteSessionViewModel(
                 }
             }
 
+            eventCollectorJob = viewModelScope.launch {
+                client.events.collect { ev -> handleSessionEvent(ev) }
+            }
+
             client.connect(profile)
         }
+    }
+
+    private fun handleSessionEvent(ev: RemoteSessionEvent) {
+        when (ev) {
+            is RemoteSessionEvent.HostCapabilities -> {
+                _uiState.update {
+                    it.copy(
+                        activeMonitorIdx = ev.monitorIdx,
+                        monitors = ev.monitors.ifEmpty { it.monitors },
+                        resolutions = ev.resolutions.ifEmpty { it.resolutions }
+                    )
+                }
+            }
+            is RemoteSessionEvent.ClipboardReceived -> {
+                _uiState.update {
+                    it.copy(clipboardText = ev.text, noticeText = "Буфер обмена скопирован с ПК")
+                }
+                _clipboardToPhone.tryEmit(ev.text)
+            }
+            is RemoteSessionEvent.ChatReceived -> {
+                _uiState.update { st ->
+                    val viewingChat = st.drawerOpen && st.drawerTab == ToolsDrawerTab.CHAT
+                    st.copy(
+                        chatMessages = st.chatMessages + ev.message,
+                        unreadChatCount = if (viewingChat) 0 else st.unreadChatCount + 1,
+                        noticeText = if (viewingChat) st.noticeText else "Чат: ${ev.message.text.take(40)}"
+                    )
+                }
+            }
+            is RemoteSessionEvent.FileListReceived -> {
+                _uiState.update { it.copy(remoteFiles = ev.files, remoteFolder = ev.folder) }
+            }
+            is RemoteSessionEvent.FileDownloadReady -> {
+                _downloadReady.tryEmit(PendingDownloadFile(ev.fileName, ev.bytes))
+                _uiState.update { it.copy(noticeText = "Файл готов к сохранению: ${ev.fileName}") }
+            }
+            is RemoteSessionEvent.FileProgress -> {
+                _uiState.update { it.copy(fileProgress = if (ev.progress.active) ev.progress else null) }
+            }
+            is RemoteSessionEvent.AudioStatus -> {
+                _uiState.update { it.copy(audioEnabled = ev.enabled, noticeText = ev.message.ifBlank { null }) }
+            }
+            is RemoteSessionEvent.PrivacyStatus -> {
+                _uiState.update { it.copy(privacyEnabled = ev.enabled) }
+            }
+            is RemoteSessionEvent.InputLockStatus -> {
+                _uiState.update { it.copy(inputLocked = ev.enabled) }
+            }
+            is RemoteSessionEvent.SystemNotice -> {
+                if (ev.text.isNotBlank()) {
+                    _uiState.update { it.copy(noticeText = ev.text) }
+                }
+            }
+        }
+    }
+
+    fun clearNotice() {
+        _uiState.update { it.copy(noticeText = null) }
     }
 
     fun retryConnection() {
@@ -132,7 +251,12 @@ class RemoteSessionViewModel(
 
     fun setControlMode(mode: ControlMode) {
         resetAllInputs()
-        _uiState.update { it.copy(controlMode = mode, editLayoutMode = if (mode != ControlMode.CUSTOM) false else it.editLayoutMode) }
+        _uiState.update {
+            it.copy(
+                controlMode = mode,
+                editLayoutMode = if (mode != ControlMode.CUSTOM) false else it.editLayoutMode
+            )
+        }
     }
 
     fun toggleEditLayoutMode() {
@@ -142,7 +266,7 @@ class RemoteSessionViewModel(
             it.copy(
                 controlMode = if (next) ControlMode.CUSTOM else it.controlMode,
                 editLayoutMode = next,
-                hudExpanded = false
+                drawerOpen = false
             )
         }
     }
@@ -152,20 +276,17 @@ class RemoteSessionViewModel(
     }
 
     fun updateCustomButton(item: CustomButtonItem) {
-        val updated = _uiState.value.customButtons.map { if (it.id == item.id) item else it }
-        persistCustomButtons(updated)
+        persistCustomButtons(_uiState.value.customButtons.map { if (it.id == item.id) item else it })
     }
 
     fun moveCustomButton(id: String, normX: Float, normY: Float) {
-        val updated = _uiState.value.customButtons.map {
+        persistCustomButtons(_uiState.value.customButtons.map {
             if (it.id == id) it.copy(normX = normX, normY = normY) else it
-        }
-        persistCustomButtons(updated)
+        })
     }
 
     fun deleteCustomButton(item: CustomButtonItem) {
-        val updated = _uiState.value.customButtons.filterNot { it.id == item.id }
-        persistCustomButtons(updated)
+        persistCustomButtons(_uiState.value.customButtons.filterNot { it.id == item.id })
     }
 
     fun applyCustomTemplate(buttons: List<CustomButtonItem>) {
@@ -177,9 +298,7 @@ class RemoteSessionViewModel(
         val updatedPreset = _uiState.value.preset.copy(customButtonsJson = encoded)
         _uiState.update { it.copy(customButtons = buttons, preset = updatedPreset) }
         if (updatedPreset.id != 0L) {
-            viewModelScope.launch {
-                repository.savePreset(updatedPreset)
-            }
+            viewModelScope.launch { repository.savePreset(updatedPreset) }
         }
     }
 
@@ -190,19 +309,52 @@ class RemoteSessionViewModel(
         }
     }
 
+    fun setScaleMode(mode: ScaleMode) {
+        _uiState.update { it.copy(scaleMode = mode, zoomScale = 1f, panX = 0f, panY = 0f) }
+    }
+
     fun cycleScaleMode() {
-        _uiState.update {
-            val next = when (it.scaleMode) {
-                ScaleMode.FIT -> ScaleMode.FILL
-                ScaleMode.FILL -> ScaleMode.ORIGINAL
-                ScaleMode.ORIGINAL -> ScaleMode.FIT
-            }
-            it.copy(scaleMode = next)
+        val next = when (_uiState.value.scaleMode) {
+            ScaleMode.FIT -> ScaleMode.FILL
+            ScaleMode.FILL -> ScaleMode.ORIGINAL
+            ScaleMode.ORIGINAL -> ScaleMode.FIT
+        }
+        setScaleMode(next)
+    }
+
+    fun setZoomPan(scale: Float, panX: Float, panY: Float) {
+        _uiState.update { it.copy(zoomScale = scale.coerceIn(1f, 4f), panX = panX, panY = panY) }
+    }
+
+    fun resetZoom() {
+        _uiState.update { it.copy(zoomScale = 1f, panX = 0f, panY = 0f) }
+    }
+
+    fun setDrawerOpen(open: Boolean, tab: ToolsDrawerTab? = null) {
+        _uiState.update { st ->
+            val targetTab = tab ?: st.drawerTab
+            val resetUnread = open && targetTab == ToolsDrawerTab.CHAT
+            st.copy(
+                drawerOpen = open,
+                drawerTab = targetTab,
+                unreadChatCount = if (resetUnread) 0 else st.unreadChatCount
+            )
+        }
+        if (open && (tab == ToolsDrawerTab.FILES_PC || _uiState.value.drawerTab == ToolsDrawerTab.FILES_PC)) {
+            requestFileList()
         }
     }
 
-    fun toggleHudExpanded() {
-        _uiState.update { it.copy(hudExpanded = !it.hudExpanded) }
+    fun selectDrawerTab(tab: ToolsDrawerTab) {
+        _uiState.update {
+            it.copy(
+                drawerTab = tab,
+                unreadChatCount = if (tab == ToolsDrawerTab.CHAT) 0 else it.unreadChatCount
+            )
+        }
+        if (tab == ToolsDrawerTab.FILES_PC) {
+            requestFileList()
+        }
     }
 
     fun toggleShortcutsBar() {
@@ -217,22 +369,160 @@ class RemoteSessionViewModel(
         _uiState.update { it.copy(controlScale = value.coerceIn(0.7f, 1.3f)) }
     }
 
+    fun toggleTrueColor(enabled: Boolean) {
+        _uiState.update { it.copy(trueColor = enabled) }
+        pushStreamConfig()
+    }
+
+    fun toggleAdaptiveAntiOcclusion(enabled: Boolean) {
+        _uiState.update { it.copy(adaptiveAntiOcclusion = enabled) }
+    }
+
     fun updateQuality(quality: StreamQuality) {
-        _uiState.update { it.copy(quality = quality) }
-        val fps = _uiState.value.targetFps
-        activeClient?.sendInput(RemoteInputEvent.ConfigUpdate(quality.jpegQuality, quality.maxWidth, fps))
+        _uiState.update {
+            it.copy(
+                quality = quality,
+                customWidth = if (quality == StreamQuality.CUSTOM) it.customWidth else quality.maxWidth,
+                customQuality = if (quality == StreamQuality.CUSTOM) it.customQuality else quality.jpegQuality
+            )
+        }
+        pushStreamConfig()
+    }
+
+    fun updateCustomStreamParams(width: Int, jpegQuality: Int) {
+        _uiState.update {
+            it.copy(
+                quality = StreamQuality.CUSTOM,
+                customWidth = width.coerceIn(640, 3840),
+                customQuality = jpegQuality.coerceIn(35, 95)
+            )
+        }
+        pushStreamConfig()
     }
 
     fun updateTargetFps(fps: Int) {
-        val clamped = fps.coerceIn(15, 120)
-        _uiState.update { it.copy(targetFps = clamped) }
-        val q = _uiState.value.quality
-        activeClient?.sendInput(RemoteInputEvent.ConfigUpdate(q.jpegQuality, q.maxWidth, clamped))
+        _uiState.update { it.copy(targetFps = fps.coerceIn(15, 144)) }
+        pushStreamConfig()
+    }
+
+    private fun pushStreamConfig() {
+        val st = _uiState.value
+        val w = if (st.quality == StreamQuality.CUSTOM) st.customWidth else st.quality.maxWidth
+        val q = if (st.quality == StreamQuality.CUSTOM) st.customQuality else st.quality.jpegQuality
+        activeClient?.sendInput(
+            RemoteInputEvent.ConfigUpdate(
+                jpegQuality = q,
+                maxWidth = w,
+                targetFps = st.targetFps,
+                trueColor = st.trueColor,
+                autoQuality = st.quality.isAuto
+            )
+        )
+    }
+
+    fun switchMonitor(index: Int) {
+        activeClient?.sendInput(RemoteInputEvent.SwitchMonitor(index))
+    }
+
+    fun setResolution(width: Int, height: Int) {
+        activeClient?.sendInput(RemoteInputEvent.SetResolution(width, height))
+    }
+
+    fun restoreResolution() {
+        activeClient?.sendInput(RemoteInputEvent.RestoreResolution)
+    }
+
+    fun toggleAudio(enabled: Boolean) {
+        activeClient?.sendInput(RemoteInputEvent.ToggleAudio(enabled))
+        _uiState.update { it.copy(audioEnabled = enabled) }
+    }
+
+    fun setAudioVolume(vol: Float) {
+        val v = vol.coerceIn(0f, 1f)
+        _uiState.update { it.copy(audioVolume = v) }
+        (activeClient as? PulseDeckWsClient)?.setAudioVolume(v)
+    }
+
+    fun togglePrivacy(enabled: Boolean) {
+        activeClient?.sendInput(RemoteInputEvent.TogglePrivacy(enabled))
+    }
+
+    fun toggleInputLock(enabled: Boolean) {
+        activeClient?.sendInput(RemoteInputEvent.ToggleInputLock(enabled))
+    }
+
+    fun requestClipboardFromPc() {
+        activeClient?.sendInput(RemoteInputEvent.RequestClipboard)
+    }
+
+    fun sendClipboardToPc(text: String) {
+        activeClient?.sendInput(RemoteInputEvent.SendClipboard(text))
+    }
+
+    fun sendUnicodeText(text: String) {
+        if (text.isNotEmpty()) {
+            activeClient?.sendInput(RemoteInputEvent.TextUnicode(text))
+        }
+    }
+
+    fun sendChatMessage(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val msg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            fromPhone = true,
+            text = trimmed,
+            timestampMs = System.currentTimeMillis()
+        )
+        _uiState.update { it.copy(chatMessages = it.chatMessages + msg) }
+        activeClient?.sendInput(RemoteInputEvent.SendChatMessage(trimmed))
+    }
+
+    fun requestFileList() {
+        activeClient?.sendInput(RemoteInputEvent.RequestFileList)
+    }
+
+    fun uploadFileToPc(fileName: String, bytes: ByteArray) {
+        val wsClient = activeClient as? PulseDeckWsClient
+        if (wsClient == null) {
+            _uiState.update { it.copy(noticeText = "Передача файлов работает только через PulseDeck WS") }
+            return
+        }
+        wsClient.uploadFile(fileName, bytes)
+    }
+
+    fun requestFileDownload(fileName: String) {
+        activeClient?.sendInput(RemoteInputEvent.RequestFileDownload(fileName))
+    }
+
+    fun triggerSystemAction(action: RemoteSystemAction) {
+        if (action == RemoteSystemAction.REBOOT || action == RemoteSystemAction.SHUTDOWN) {
+            _uiState.update { it.copy(confirmSystemAction = action) }
+        } else {
+            activeClient?.sendInput(RemoteInputEvent.SystemCommand(action))
+        }
+    }
+
+    fun dismissSystemConfirm() {
+        _uiState.update { it.copy(confirmSystemAction = null) }
+    }
+
+    fun confirmPendingSystemAction() {
+        val act = _uiState.value.confirmSystemAction ?: return
+        _uiState.update { it.copy(confirmSystemAction = null) }
+        activeClient?.sendInput(RemoteInputEvent.SystemCommand(act))
     }
 
     fun endSession(reason: String = "Завершено пользователем") {
         stopActiveClient(recordLog = true, reason = reason)
-        _uiState.update { it.copy(sessionState = RemoteSessionState.Disconnected, profile = null, editLayoutMode = false) }
+        _uiState.update {
+            it.copy(
+                sessionState = RemoteSessionState.Disconnected,
+                profile = null,
+                editLayoutMode = false,
+                drawerOpen = false
+            )
+        }
     }
 
     private fun stopActiveClient(recordLog: Boolean, reason: String = "Отключено") {
@@ -241,6 +531,8 @@ class RemoteSessionViewModel(
 
         stateCollectorJob?.cancel()
         stateCollectorJob = null
+        eventCollectorJob?.cancel()
+        eventCollectorJob = null
 
         val client = activeClient
         activeClient = null
@@ -278,11 +570,12 @@ class RemoteSessionViewModel(
 
     class Factory(
         private val repository: PulseDeckRepository,
-        private val okHttpClient: OkHttpClient
+        private val okHttpClient: OkHttpClient,
+        private val appContext: Context? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return RemoteSessionViewModel(repository, okHttpClient) as T
+            return RemoteSessionViewModel(repository, okHttpClient, appContext) as T
         }
     }
 }

@@ -1,11 +1,22 @@
 package com.example
 
+import android.app.PictureInPictureParams
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -14,7 +25,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Gamepad
@@ -45,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -65,8 +76,11 @@ import com.example.ui.screens.RemoteStreamScreen
 import com.example.ui.theme.PulseDeckTheme
 import com.example.ui.viewmodel.ControlsViewModel
 import com.example.ui.viewmodel.PcHubViewModel
+import com.example.ui.viewmodel.PendingDownloadFile
 import com.example.ui.viewmodel.RemoteSessionViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class HubTab(
     val labelRes: Int,
@@ -82,6 +96,7 @@ enum class HubTab(
 class MainActivity : ComponentActivity() {
 
     private lateinit var container: AppContainer
+    private val inPipMode = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,8 +107,29 @@ class MainActivity : ComponentActivity() {
             PulseDeckTheme {
                 PulseDeckApp(
                     container = container,
+                    isInPip = inPipMode.value,
+                    onEnterPip = { enterMiniWindowPip() },
                     onSetStreamMode = { active -> applyStreamWindowMode(active) }
                 )
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPipMode.value = isInPictureInPictureMode
+    }
+
+    private fun enterMiniWindowPip() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
             }
         }
     }
@@ -103,11 +139,13 @@ class MainActivity : ComponentActivity() {
         if (active) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            // Просим экран работать на максимальной частоте (90/120 Гц), если поддерживается
             runCatching {
                 val activeDisplay = window.decorView.display ?: return@runCatching
                 val bestMode = activeDisplay.supportedModes
-                    .filter { it.physicalWidth == activeDisplay.mode.physicalWidth && it.physicalHeight == activeDisplay.mode.physicalHeight }
+                    .filter {
+                        it.physicalWidth == activeDisplay.mode.physicalWidth &&
+                            it.physicalHeight == activeDisplay.mode.physicalHeight
+                    }
                     .maxByOrNull { it.refreshRate }
                     ?: activeDisplay.supportedModes.maxByOrNull { it.refreshRate }
                 if (bestMode != null) {
@@ -135,8 +173,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PulseDeckApp(
     container: AppContainer,
+    isInPip: Boolean,
+    onEnterPip: () -> Unit,
     onSetStreamMode: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     val hubViewModel: PcHubViewModel = viewModel(
         factory = PcHubViewModel.Factory(container.repository, container.networkTools)
     )
@@ -144,7 +185,11 @@ private fun PulseDeckApp(
         factory = ControlsViewModel.Factory(container.repository)
     )
     val sessionViewModel: RemoteSessionViewModel = viewModel(
-        factory = RemoteSessionViewModel.Factory(container.repository, container.okHttpClient)
+        factory = RemoteSessionViewModel.Factory(
+            container.repository,
+            container.okHttpClient,
+            container.appContext
+        )
     )
 
     val hubState by hubViewModel.uiState.collectAsStateWithLifecycle()
@@ -156,19 +201,63 @@ private fun PulseDeckApp(
     var showAddDialog by remember { mutableStateOf(false) }
     var showLanScanner by remember { mutableStateOf(false) }
     var inStream by remember { mutableStateOf(false) }
+    var pendingSaveFile by remember { mutableStateOf<PendingDownloadFile?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(hubViewModel) {
-        hubViewModel.toastMessage.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
+    // SAF OpenDocument для отправки файла на ПК (без разрешений на хранилище)
+    val uploadPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val filePair = withContext(Dispatchers.IO) {
+                    val name = queryFileName(context, uri) ?: "upload_${System.currentTimeMillis()}"
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    if (bytes != null) name to bytes else null
+                }
+                if (filePair != null) {
+                    sessionViewModel.uploadFileToPc(filePair.first, filePair.second)
+                }
+            }
         }
     }
-    LaunchedEffect(controlsViewModel) {
-        controlsViewModel.toastMessage.collect { msg ->
-            snackbarHostState.showSnackbar(msg)
+
+    // SAF CreateDocument для сохранения файла с ПК на телефон (без разрешений на хранилище)
+    val downloadSaver = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri: Uri? ->
+        val pending = pendingSaveFile
+        pendingSaveFile = null
+        if (uri != null && pending != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(pending.bytes) }
+                }
+            }
         }
+    }
+
+    LaunchedEffect(sessionViewModel) {
+        sessionViewModel.downloadReady.collect { pending ->
+            pendingSaveFile = pending
+            downloadSaver.launch(pending.fileName)
+        }
+    }
+
+    LaunchedEffect(sessionViewModel) {
+        sessionViewModel.clipboardToPhone.collect { text ->
+            val cm = context.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("PulseDeck", text))
+        }
+    }
+
+    LaunchedEffect(hubViewModel) {
+        hubViewModel.toastMessage.collect { msg -> snackbarHostState.showSnackbar(msg) }
+    }
+    LaunchedEffect(controlsViewModel) {
+        controlsViewModel.toastMessage.collect { msg -> snackbarHostState.showSnackbar(msg) }
     }
 
     LaunchedEffect(inStream) {
@@ -176,14 +265,13 @@ private fun PulseDeckApp(
     }
 
     DisposableEffect(Unit) {
-        onDispose {
-            onSetStreamMode(false)
-        }
+        onDispose { onSetStreamMode(false) }
     }
 
     if (inStream) {
         RemoteStreamScreen(
             state = sessionState,
+            isInPip = isInPip,
             onInput = sessionViewModel::sendInput,
             onResetInputs = sessionViewModel::resetAllInputs,
             onControlModeChange = sessionViewModel::setControlMode,
@@ -194,13 +282,44 @@ private fun PulseDeckApp(
             onDeleteCustomButton = sessionViewModel::deleteCustomButton,
             onApplyCustomTemplate = sessionViewModel::applyCustomTemplate,
             onToggleMouseMode = sessionViewModel::toggleMouseMode,
-            onCycleScaleMode = sessionViewModel::cycleScaleMode,
-            onToggleHud = sessionViewModel::toggleHudExpanded,
+            onSetScaleMode = sessionViewModel::setScaleMode,
+            onSetZoomPan = sessionViewModel::setZoomPan,
+            onResetZoom = sessionViewModel::resetZoom,
+            onSetDrawerOpen = sessionViewModel::setDrawerOpen,
+            onSelectDrawerTab = sessionViewModel::selectDrawerTab,
             onToggleShortcuts = sessionViewModel::toggleShortcutsBar,
             onOpacityChange = sessionViewModel::updateOverlayOpacity,
             onScaleChange = sessionViewModel::updateControlScale,
             onQualityChange = sessionViewModel::updateQuality,
+            onCustomParamsChange = sessionViewModel::updateCustomStreamParams,
             onFpsChange = sessionViewModel::updateTargetFps,
+            onTrueColorChange = sessionViewModel::toggleTrueColor,
+            onAdaptiveAntiOcclusionChange = sessionViewModel::toggleAdaptiveAntiOcclusion,
+            onSwitchMonitor = sessionViewModel::switchMonitor,
+            onSetResolution = sessionViewModel::setResolution,
+            onRestoreResolution = sessionViewModel::restoreResolution,
+            onEnterMiniWindow = onEnterPip,
+            onSendUnicodeText = sessionViewModel::sendUnicodeText,
+            onSendChat = sessionViewModel::sendChatMessage,
+            onToggleAudio = sessionViewModel::toggleAudio,
+            onAudioVolumeChange = sessionViewModel::setAudioVolume,
+            onTogglePrivacy = sessionViewModel::togglePrivacy,
+            onToggleInputLock = sessionViewModel::toggleInputLock,
+            onCopyFromPc = sessionViewModel::requestClipboardFromPc,
+            onPasteToPc = {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                val txt = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                if (txt.isNotEmpty()) {
+                    sessionViewModel.sendClipboardToPc(txt)
+                }
+            },
+            onRefreshFiles = sessionViewModel::requestFileList,
+            onPickUploadFile = { uploadPicker.launch(arrayOf("*/*")) },
+            onDownloadFile = sessionViewModel::requestFileDownload,
+            onSystemAction = sessionViewModel::triggerSystemAction,
+            onConfirmSystemAction = sessionViewModel::confirmPendingSystemAction,
+            onDismissSystemConfirm = sessionViewModel::dismissSystemConfirm,
+            onClearNotice = sessionViewModel::clearNotice,
             onRetry = sessionViewModel::retryConnection,
             onExit = {
                 sessionViewModel.endSession()
@@ -232,9 +351,7 @@ private fun PulseDeckApp(
                 hosts = hubState.discoveredHosts,
                 onStartScan = hubViewModel::startLanScan,
                 onStopScan = hubViewModel::stopLanScan,
-                onAddHost = { host ->
-                    hubViewModel.addDiscoveredHost(host)
-                },
+                onAddHost = { host -> hubViewModel.addDiscoveredHost(host) },
                 onDismiss = { showLanScanner = false }
             )
         }
@@ -366,3 +483,9 @@ private fun PulseDeckApp(
         }
     }
 }
+
+private fun queryFileName(context: Context, uri: Uri): String? = runCatching {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0) else null
+    }
+}.getOrNull()

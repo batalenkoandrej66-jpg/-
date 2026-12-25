@@ -7,7 +7,8 @@ import com.example.data.remote.NetworkTools
 import okhttp3.OkHttpClient
 
 class AppContainer(context: Context) {
-    private val database: PulseDeckDatabase = PulseDeckDatabase.getInstance(context)
+    val appContext: Context = context.applicationContext
+    private val database: PulseDeckDatabase = PulseDeckDatabase.getInstance(appContext)
 
     val repository: PulseDeckRepository = PulseDeckRepository(
         pcDao = database.pcProfileDao(),
@@ -17,5 +18,5 @@ class AppContainer(context: Context) {
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder().build()
 
-    val networkTools: NetworkTools = NetworkTools(context.applicationContext)
+    val networkTools: NetworkTools = NetworkTools(appContext)
 }

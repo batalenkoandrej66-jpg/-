@@ -94,7 +94,7 @@ jobs:
 
       - name: Build PulseDeckHost.exe
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "PulseDeckHost" pc_host/pulsedeck_host_app.py
+          pyinstaller --noconfirm --onefile --windowed --paths pc_host --hidden-import pulsedeck_tools --hidden-import pyaudiowpatch --name "PulseDeckHost" pc_host/pulsedeck_host_app.py
 
       - name: Upload PulseDeckHost.exe artifact
         uses: actions/upload-artifact@v4

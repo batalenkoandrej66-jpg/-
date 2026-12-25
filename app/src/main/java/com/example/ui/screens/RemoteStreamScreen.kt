@@ -4,11 +4,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,74 +15,86 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.ControlMode
 import com.example.data.local.CustomButtonItem
 import com.example.data.local.CustomControlTemplates
-import com.example.data.local.MouseMode
 import com.example.data.local.ScaleMode
 import com.example.data.local.StreamQuality
 import com.example.data.remote.RemoteInputEvent
 import com.example.data.remote.RemoteSessionState
+import com.example.data.remote.RemoteSystemAction
 import com.example.data.remote.SystemShortcut
 import com.example.ui.components.CustomButtonEditorDialog
 import com.example.ui.components.CustomControlsOverlay
 import com.example.ui.components.GamepadOverlay
 import com.example.ui.components.StatusPill
+import com.example.ui.components.StreamToolsDrawer
 import com.example.ui.components.TouchpadOverlay
 import com.example.ui.viewmodel.ActiveSessionUiState
+import com.example.ui.viewmodel.ToolsDrawerTab
+import kotlinx.coroutines.delay
 
 @Composable
 fun RemoteStreamScreen(
     state: ActiveSessionUiState,
+    isInPip: Boolean = false,
     onInput: (RemoteInputEvent) -> Unit,
     onResetInputs: () -> Unit,
     onControlModeChange: (ControlMode) -> Unit,
@@ -94,30 +105,62 @@ fun RemoteStreamScreen(
     onDeleteCustomButton: (CustomButtonItem) -> Unit,
     onApplyCustomTemplate: (List<CustomButtonItem>) -> Unit,
     onToggleMouseMode: () -> Unit,
-    onCycleScaleMode: () -> Unit,
-    onToggleHud: () -> Unit,
+    onSetScaleMode: (ScaleMode) -> Unit,
+    onSetZoomPan: (Float, Float, Float) -> Unit,
+    onResetZoom: () -> Unit,
+    onSetDrawerOpen: (Boolean, ToolsDrawerTab?) -> Unit,
+    onSelectDrawerTab: (ToolsDrawerTab) -> Unit,
     onToggleShortcuts: () -> Unit,
     onOpacityChange: (Float) -> Unit,
     onScaleChange: (Float) -> Unit,
     onQualityChange: (StreamQuality) -> Unit,
+    onCustomParamsChange: (Int, Int) -> Unit,
     onFpsChange: (Int) -> Unit,
+    onTrueColorChange: (Boolean) -> Unit,
+    onAdaptiveAntiOcclusionChange: (Boolean) -> Unit,
+    onSwitchMonitor: (Int) -> Unit,
+    onSetResolution: (Int, Int) -> Unit,
+    onRestoreResolution: () -> Unit,
+    onEnterMiniWindow: () -> Unit,
+    onSendUnicodeText: (String) -> Unit,
+    onSendChat: (String) -> Unit,
+    onToggleAudio: (Boolean) -> Unit,
+    onAudioVolumeChange: (Float) -> Unit,
+    onTogglePrivacy: (Boolean) -> Unit,
+    onToggleInputLock: (Boolean) -> Unit,
+    onCopyFromPc: () -> Unit,
+    onPasteToPc: () -> Unit,
+    onRefreshFiles: () -> Unit,
+    onPickUploadFile: () -> Unit,
+    onDownloadFile: (String) -> Unit,
+    onSystemAction: (RemoteSystemAction) -> Unit,
+    onConfirmSystemAction: () -> Unit,
+    onDismissSystemConfirm: () -> Unit,
+    onClearNotice: () -> Unit,
     onRetry: () -> Unit,
     onExit: () -> Unit
 ) {
     var showAddButtonDialog by remember { mutableStateOf(false) }
     var editingButton by remember { mutableStateOf<CustomButtonItem?>(null) }
+    var showUnicodeDialog by remember { mutableStateOf(false) }
+    var unicodeDraft by remember { mutableStateOf("") }
 
     BackHandler {
-        if (state.editLayoutMode) {
-            onToggleEditLayout()
-        } else {
-            onExit()
+        when {
+            state.drawerOpen -> onSetDrawerOpen(false, null)
+            state.editLayoutMode -> onToggleEditLayout()
+            else -> onExit()
         }
     }
 
     DisposableEffect(Unit) {
-        onDispose {
-            onResetInputs()
+        onDispose { onResetInputs() }
+    }
+
+    LaunchedEffect(state.noticeText) {
+        if (state.noticeText != null) {
+            delay(2600L)
+            onClearNotice()
         }
     }
 
@@ -148,10 +191,79 @@ fun RemoteStreamScreen(
         )
     }
 
+    if (showUnicodeDialog && !isInPip) {
+        AlertDialog(
+            onDismissRequest = { showUnicodeDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Ввод текста на ПК") },
+            text = {
+                OutlinedTextField(
+                    value = unicodeDraft,
+                    onValueChange = { unicodeDraft = it },
+                    placeholder = { Text("Русский, английский, ссылки…") },
+                    singleLine = false,
+                    maxLines = 4,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("unicode_text_input")
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnicodeDialog = false }) { Text("Отмена") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (unicodeDraft.isNotEmpty()) {
+                            onSendUnicodeText(unicodeDraft)
+                            unicodeDraft = ""
+                        }
+                        showUnicodeDialog = false
+                    },
+                    modifier = Modifier.testTag("unicode_text_send")
+                ) {
+                    Text("Вставить на ПК")
+                }
+            }
+        )
+    }
+
+    val pendingSys = state.confirmSystemAction
+    if (pendingSys != null && !isInPip) {
+        AlertDialog(
+            onDismissRequest = onDismissSystemConfirm,
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Подтвердите действие") },
+            text = {
+                Text("Вы действительно хотите выполнить команду «${pendingSys.label}» на удалённом ПК?")
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissSystemConfirm) { Text("Отмена") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmSystemAction,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Подтвердить")
+                }
+            }
+        )
+    }
+
     val contentScale = when (state.scaleMode) {
         ScaleMode.FIT -> ContentScale.Fit
         ScaleMode.FILL -> ContentScale.Crop
         ScaleMode.ORIGINAL -> ContentScale.None
+    }
+
+    val insetModifier = if (state.adaptiveAntiOcclusion && !isInPip) {
+        Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+    } else {
+        Modifier
     }
 
     Box(
@@ -161,423 +273,375 @@ fun RemoteStreamScreen(
     ) {
         when (val s = state.sessionState) {
             is RemoteSessionState.Streaming -> {
-                // Live video frame from real PC host
-                if (s.frame != null) {
-                    Image(
-                        bitmap = s.frame.asImageBitmap(),
-                        contentDescription = stringResource(R.string.cd_remote_frame),
-                        contentScale = contentScale,
-                        filterQuality = FilterQuality.High,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // Основная область видео (в стиле StarDesk: справа аккуратная панель быстрого доступа)
                     Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .then(insetModifier)
+                            .clipToBounds()
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                            Text(
-                                text = "Ожидание первого кадра от ${s.serverName}…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                // Active input overlays (background touchpad works everywhere except VIEW_ONLY / edit mode)
-                when (state.controlMode) {
-                    ControlMode.TOUCHPAD -> {
-                        TouchpadOverlay(
-                            mouseMode = state.mouseMode,
-                            sensitivity = state.mouseSensitivity,
-                            invertYAxis = state.preset.invertYAxis,
-                            opacity = state.overlayOpacity,
-                            showButtons = true,
-                            passThrough = false,
-                            remoteWidth = s.remoteWidth,
-                            remoteHeight = s.remoteHeight,
-                            scaleMode = state.scaleMode,
-                            onInput = onInput
-                        )
-                    }
-                    ControlMode.GAMEPAD -> {
-                        TouchpadOverlay(
-                            mouseMode = state.mouseMode,
-                            sensitivity = state.mouseSensitivity,
-                            invertYAxis = state.preset.invertYAxis,
-                            opacity = state.overlayOpacity,
-                            showButtons = false,
-                            passThrough = true,
-                            remoteWidth = s.remoteWidth,
-                            remoteHeight = s.remoteHeight,
-                            scaleMode = state.scaleMode,
-                            onInput = onInput
-                        )
-                        GamepadOverlay(
-                            preset = state.preset,
-                            opacity = state.overlayOpacity,
-                            scale = state.controlScale,
-                            showRightStick = true,
-                            onInput = onInput
-                        )
-                    }
-                    ControlMode.HYBRID -> {
-                        TouchpadOverlay(
-                            mouseMode = state.mouseMode,
-                            sensitivity = state.mouseSensitivity,
-                            invertYAxis = state.preset.invertYAxis,
-                            opacity = state.overlayOpacity,
-                            showButtons = false,
-                            passThrough = true,
-                            remoteWidth = s.remoteWidth,
-                            remoteHeight = s.remoteHeight,
-                            scaleMode = state.scaleMode,
-                            onInput = onInput
-                        )
-                        GamepadOverlay(
-                            preset = state.preset,
-                            opacity = state.overlayOpacity,
-                            scale = state.controlScale * 0.9f,
-                            showRightStick = false,
-                            onInput = onInput
-                        )
-                    }
-                    ControlMode.CUSTOM -> {
-                        if (!state.editLayoutMode && state.preset.customTouchpadEnabled) {
-                            TouchpadOverlay(
-                                mouseMode = state.mouseMode,
-                                sensitivity = state.mouseSensitivity,
-                                invertYAxis = state.preset.invertYAxis,
-                                opacity = state.overlayOpacity,
-                                showButtons = false,
-                                passThrough = true,
-                                remoteWidth = s.remoteWidth,
-                                remoteHeight = s.remoteHeight,
-                                scaleMode = state.scaleMode,
-                                onInput = onInput
-                            )
-                        }
-                        CustomControlsOverlay(
-                            buttons = state.customButtons,
-                            opacity = state.overlayOpacity,
-                            scale = state.controlScale,
-                            hapticsEnabled = state.preset.hapticsEnabled,
-                            editMode = state.editLayoutMode,
-                            onInput = onInput,
-                            onMoveButton = onMoveCustomButton,
-                            onTapEditButton = { editingButton = it }
-                        )
-                    }
-                    ControlMode.VIEW_ONLY -> Unit
-                }
-
-                // Floating top telemetry / edit toolbar
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(top = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (state.editLayoutMode) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = Color(0xEE0D131C),
-                            border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.secondary)
-                        ) {
-                            Row(
+                        if (s.frame != null) {
+                            Image(
+                                bitmap = s.frame.asImageBitmap(),
+                                contentDescription = stringResource(R.string.cd_remote_frame),
+                                contentScale = contentScale,
+                                filterQuality = FilterQuality.High,
                                 modifier = Modifier
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    .fillMaxSize()
+                                    .graphicsLayer(
+                                        scaleX = state.zoomScale,
+                                        scaleY = state.zoomScale,
+                                        translationX = state.panX,
+                                        translationY = state.panY
+                                    )
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = "Перетаскивайте кнопки • Тап — изменить",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.secondary
-                                )
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { showAddButtonDialog = true },
-                                    leadingIcon = {
-                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    },
-                                    label = { Text("Кнопка") },
-                                    modifier = Modifier.testTag("stream_add_custom_btn")
-                                )
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { onApplyCustomTemplate(CustomControlTemplates.wasdMouse()) },
-                                    label = { Text("WASD") }
-                                )
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { onApplyCustomTemplate(CustomControlTemplates.shooter()) },
-                                    label = { Text("Шутер") }
-                                )
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { onApplyCustomTemplate(CustomControlTemplates.racing()) },
-                                    label = { Text("Гонки") }
-                                )
-                                Button(
-                                    onClick = onToggleEditLayout,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.secondary,
-                                        contentColor = MaterialTheme.colorScheme.onSecondary
-                                    ),
-                                    modifier = Modifier.testTag("stream_done_edit_layout")
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Готово")
-                                }
-                            }
-                        }
-                    } else {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = Color(0xCC0A0E14),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 14.dp, end = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                val pingColor = when {
-                                    s.latencyMs in 1..25 -> MaterialTheme.colorScheme.secondary
-                                    s.latencyMs in 26..60 -> Color(0xFFFFCA28)
-                                    s.latencyMs > 60 -> MaterialTheme.colorScheme.error
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                                Text(
-                                    text = "${s.fps} FPS",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = if (s.latencyMs > 0) "${s.latencyMs} мс" else "— мс",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = pingColor
-                                )
-                                Text(
-                                    text = state.controlMode.displayName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                IconButton(
-                                    onClick = onToggleHud,
-                                    modifier = Modifier.testTag("stream_toggle_hud_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (state.hudExpanded) Icons.Rounded.Close else Icons.Rounded.Tune,
-                                        contentDescription = stringResource(R.string.cd_toggle_hud),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
+                                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                                    Text(
+                                        text = "Ожидание первого кадра от ${s.serverName}…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
                         }
-                    }
 
-                    // Expanded HUD settings strip
-                    AnimatedVisibility(
-                        visible = state.hudExpanded && !state.editLayoutMode,
-                        enter = fadeIn() + slideInVertically { -it / 2 },
-                        exit = fadeOut() + slideOutVertically { -it / 2 }
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = Color(0xEE0D131C),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.padding(horizontal = 16.dp)
-                        ) {
+                        if (!isInPip) {
+                            // Слои управления (мышь + зум + геймпад + свой макет)
+                            when (state.controlMode) {
+                                ControlMode.TOUCHPAD -> {
+                                    TouchpadOverlay(
+                                        mouseMode = state.mouseMode,
+                                        sensitivity = state.mouseSensitivity,
+                                        invertYAxis = state.preset.invertYAxis,
+                                        opacity = state.overlayOpacity,
+                                        showButtons = true,
+                                        passThrough = false,
+                                        remoteWidth = s.remoteWidth,
+                                        remoteHeight = s.remoteHeight,
+                                        scaleMode = state.scaleMode,
+                                        zoomScale = state.zoomScale,
+                                        panX = state.panX,
+                                        panY = state.panY,
+                                        onZoomPanChange = onSetZoomPan,
+                                        onInput = onInput
+                                    )
+                                }
+                                ControlMode.GAMEPAD -> {
+                                    TouchpadOverlay(
+                                        mouseMode = state.mouseMode,
+                                        sensitivity = state.mouseSensitivity,
+                                        invertYAxis = state.preset.invertYAxis,
+                                        opacity = state.overlayOpacity,
+                                        showButtons = false,
+                                        passThrough = true,
+                                        remoteWidth = s.remoteWidth,
+                                        remoteHeight = s.remoteHeight,
+                                        scaleMode = state.scaleMode,
+                                        zoomScale = state.zoomScale,
+                                        panX = state.panX,
+                                        panY = state.panY,
+                                        onZoomPanChange = onSetZoomPan,
+                                        onInput = onInput
+                                    )
+                                    GamepadOverlay(
+                                        preset = state.preset,
+                                        opacity = state.overlayOpacity,
+                                        scale = state.controlScale,
+                                        showRightStick = true,
+                                        onInput = onInput
+                                    )
+                                }
+                                ControlMode.HYBRID -> {
+                                    TouchpadOverlay(
+                                        mouseMode = state.mouseMode,
+                                        sensitivity = state.mouseSensitivity,
+                                        invertYAxis = state.preset.invertYAxis,
+                                        opacity = state.overlayOpacity,
+                                        showButtons = false,
+                                        passThrough = true,
+                                        remoteWidth = s.remoteWidth,
+                                        remoteHeight = s.remoteHeight,
+                                        scaleMode = state.scaleMode,
+                                        zoomScale = state.zoomScale,
+                                        panX = state.panX,
+                                        panY = state.panY,
+                                        onZoomPanChange = onSetZoomPan,
+                                        onInput = onInput
+                                    )
+                                    GamepadOverlay(
+                                        preset = state.preset,
+                                        opacity = state.overlayOpacity,
+                                        scale = state.controlScale * 0.9f,
+                                        showRightStick = false,
+                                        onInput = onInput
+                                    )
+                                }
+                                ControlMode.CUSTOM -> {
+                                    if (!state.editLayoutMode && state.preset.customTouchpadEnabled) {
+                                        TouchpadOverlay(
+                                            mouseMode = state.mouseMode,
+                                            sensitivity = state.mouseSensitivity,
+                                            invertYAxis = state.preset.invertYAxis,
+                                            opacity = state.overlayOpacity,
+                                            showButtons = false,
+                                            passThrough = true,
+                                            remoteWidth = s.remoteWidth,
+                                            remoteHeight = s.remoteHeight,
+                                            scaleMode = state.scaleMode,
+                                            zoomScale = state.zoomScale,
+                                            panX = state.panX,
+                                            panY = state.panY,
+                                            onZoomPanChange = onSetZoomPan,
+                                            onInput = onInput
+                                        )
+                                    }
+                                    CustomControlsOverlay(
+                                        buttons = state.customButtons,
+                                        opacity = state.overlayOpacity,
+                                        scale = state.controlScale,
+                                        hapticsEnabled = state.preset.hapticsEnabled,
+                                        editMode = state.editLayoutMode,
+                                        onInput = onInput,
+                                        onMoveButton = onMoveCustomButton,
+                                        onTapEditButton = { editingButton = it }
+                                    )
+                                }
+                                ControlMode.VIEW_ONLY -> Unit
+                            }
+
+                            // Телеметрия слева сверху в стиле StarDesk
                             Column(
                                 modifier = Modifier
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    .align(Alignment.TopStart)
+                                    .padding(start = 8.dp, top = 6.dp)
+                                    .background(Color(0x88000000), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                                    .testTag("stream_telemetry_overlay"),
+                                verticalArrangement = Arrangement.spacedBy(1.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                val pingText = if (s.latencyMs > 0) "${s.latencyMs} мс" else "— мс"
+                                val mbpsText = String.format("%.1f Мбит/с", s.bitrateMbps)
+                                val lossText = String.format("%.1f%% loss", s.lossPercent)
+                                TelemetryLine("${s.fps} fps", MaterialTheme.colorScheme.primary)
+                                TelemetryLine(mbpsText, Color.White.copy(alpha = 0.88f))
+                                TelemetryLine(pingText, if (s.latencyMs in 1..35) MaterialTheme.colorScheme.secondary else Color(0xFFFFCA28))
+                                TelemetryLine("${s.frameDecodeMs} ms frm", Color.White.copy(alpha = 0.78f))
+                                TelemetryLine(lossText, Color.White.copy(alpha = 0.72f))
+                                TelemetryLine(state.quality.shortLabel, Color.White.copy(alpha = 0.82f))
+                                TelemetryLine(s.networkLabel, Color.White.copy(alpha = 0.72f))
+                            }
+
+                            // Панель редактирования своего макета
+                            if (state.editLayoutMode) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = Color(0xEE0D131C),
+                                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.secondary),
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 6.dp)
                                 ) {
-                                    ControlMode.entries.forEach { mode ->
-                                        FilterChip(
-                                            selected = state.controlMode == mode,
-                                            onClick = { onControlModeChange(mode) },
-                                            label = { Text(mode.displayName) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                selectedLabelColor = MaterialTheme.colorScheme.primary
-                                            ),
-                                            modifier = Modifier.testTag("stream_mode_${mode.name.lowercase()}")
-                                        )
-                                    }
-
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = onToggleEditLayout,
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Rounded.Edit,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        },
-                                        label = { Text("Макет") },
-                                        modifier = Modifier.testTag("stream_edit_layout_button")
-                                    )
-
-                                    FilterChip(
-                                        selected = state.mouseMode == MouseMode.RELATIVE,
-                                        onClick = onToggleMouseMode,
-                                        label = {
-                                            Text(
-                                                if (state.mouseMode == MouseMode.RELATIVE) "Мышь: FPS" else "Мышь: Абс."
-                                            )
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                            selectedLabelColor = MaterialTheme.colorScheme.tertiary
-                                        ),
-                                        modifier = Modifier.testTag("stream_mouse_mode_button")
-                                    )
-
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = onCycleScaleMode,
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Rounded.AspectRatio,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        },
-                                        label = { Text(state.scaleMode.displayName) }
-                                    )
-
-                                    FilterChip(
-                                        selected = state.showShortcutsBar,
-                                        onClick = onToggleShortcuts,
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Rounded.Keyboard,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        },
-                                        label = { Text("Клавиши") },
-                                        modifier = Modifier.testTag("stream_shortcuts_toggle")
-                                    )
-
-                                    Button(
-                                        onClick = onExit,
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                                            contentColor = MaterialTheme.colorScheme.error
-                                        ),
-                                        modifier = Modifier.testTag("stream_disconnect_button")
+                                    Row(
+                                        modifier = Modifier
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Text(stringResource(R.string.action_disconnect))
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    StreamQuality.entries.forEach { q ->
+                                        Text(
+                                            text = "Перетащите кнопки • Тап — изменить",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
                                         FilterChip(
-                                            selected = state.quality == q,
-                                            onClick = { onQualityChange(q) },
-                                            label = { Text(q.displayName) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                                selectedLabelColor = MaterialTheme.colorScheme.secondary
-                                            )
+                                            selected = false,
+                                            onClick = { showAddButtonDialog = true },
+                                            leadingIcon = {
+                                                Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
+                                            },
+                                            label = { Text("Кнопка") },
+                                            modifier = Modifier.testTag("stream_add_custom_btn")
                                         )
-                                    }
-                                    listOf(30, 60, 90, 120).forEach { fps ->
                                         FilterChip(
-                                            selected = state.targetFps == fps,
-                                            onClick = { onFpsChange(fps) },
-                                            label = { Text("$fps FPS") }
+                                            selected = false,
+                                            onClick = { onApplyCustomTemplate(CustomControlTemplates.wasdMouse()) },
+                                            label = { Text("WASD") }
                                         )
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = { onApplyCustomTemplate(CustomControlTemplates.shooter()) },
+                                            label = { Text("Шутер") }
+                                        )
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = { onApplyCustomTemplate(CustomControlTemplates.racing()) },
+                                            label = { Text("Гонки") }
+                                        )
+                                        Button(
+                                            onClick = onToggleEditLayout,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.secondary,
+                                                contentColor = MaterialTheme.colorScheme.onSecondary
+                                            ),
+                                            modifier = Modifier.testTag("stream_done_edit_layout")
+                                        ) {
+                                            Icon(Icons.Rounded.Check, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Готово")
+                                        }
                                     }
-                                }
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Text(
-                                        text = "Прозр. ${(state.overlayOpacity * 100).toInt()}%",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Slider(
-                                        value = state.overlayOpacity,
-                                        onValueChange = onOpacityChange,
-                                        valueRange = 0.25f..1.0f,
-                                        modifier = Modifier.width(120.dp),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = MaterialTheme.colorScheme.primary,
-                                            activeTrackColor = MaterialTheme.colorScheme.primary
-                                        )
-                                    )
-                                    Text(
-                                        text = "Разм. ${(state.controlScale * 100).toInt()}%",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Slider(
-                                        value = state.controlScale,
-                                        onValueChange = onScaleChange,
-                                        valueRange = 0.7f..1.3f,
-                                        modifier = Modifier.width(120.dp),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = MaterialTheme.colorScheme.secondary,
-                                            activeTrackColor = MaterialTheme.colorScheme.secondary
-                                        )
-                                    )
                                 }
                             }
-                        }
-                    }
 
-                    // Quick system shortcuts bar
-                    AnimatedVisibility(visible = state.showShortcutsBar && !state.editLayoutMode) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color(0xE00D131C),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                        ) {
-                            Row(
+                            // Закреплённая панель быстрых клавиш
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = state.showShortcutsBar && !state.editLayoutMode,
                                 modifier = Modifier
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = 6.dp)
                             ) {
-                                SystemShortcut.entries.forEach { shortcut ->
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = { onInput(RemoteInputEvent.ShortcutCombo(shortcut)) },
-                                        label = { Text(shortcut.label) }
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color(0xE00D131C),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        SystemShortcut.entries.forEach { shortcut ->
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = { onInput(RemoteInputEvent.ShortcutCombo(shortcut)) },
+                                                label = { Text(shortcut.label) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Всплывающее уведомление о статусе команды / файла / чата
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = state.noticeText != null,
+                                enter = fadeIn(),
+                                exit = fadeOut(),
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 78.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = Color(0xE6141B26),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                                ) {
+                                    Text(
+                                        text = state.noticeText ?: "",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                     )
                                 }
                             }
                         }
                     }
+
+                    // Правая вертикальная панель быстрого доступа в стиле StarDesk
+                    if (!isInPip && !state.editLayoutMode) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(60.dp)
+                                .background(Color(0xE00B0E14))
+                                .padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            SidebarRailAction(
+                                icon = Icons.Rounded.Tune,
+                                label = "Панель",
+                                badgeCount = state.unreadChatCount,
+                                onClick = { onSetDrawerOpen(true, null) },
+                                tag = "stream_rail_panel"
+                            )
+                            SidebarRailAction(
+                                icon = Icons.Rounded.Keyboard,
+                                label = "Текст",
+                                onClick = { showUnicodeDialog = true },
+                                tag = "stream_rail_keyboard"
+                            )
+                            SidebarRailAction(
+                                icon = Icons.Rounded.DesktopWindows,
+                                label = "Стол",
+                                onClick = { onSystemAction(RemoteSystemAction.MINIMIZE_ALL) },
+                                tag = "stream_rail_desktop"
+                            )
+                            SidebarRailAction(
+                                icon = Icons.Rounded.GridView,
+                                label = "Окна",
+                                onClick = { onSystemAction(RemoteSystemAction.ALT_TAB) },
+                                tag = "stream_rail_windows"
+                            )
+                        }
+                    }
+                }
+
+                // Выдвижная шторка с инструментами справа
+                if (!isInPip) {
+                    StreamToolsDrawer(
+                        visible = state.drawerOpen,
+                        state = state,
+                        remoteWidth = s.remoteWidth,
+                        remoteHeight = s.remoteHeight,
+                        onClose = { onSetDrawerOpen(false, null) },
+                        onSelectTab = onSelectDrawerTab,
+                        onFpsChange = onFpsChange,
+                        onQualityChange = onQualityChange,
+                        onCustomParamsChange = onCustomParamsChange,
+                        onTrueColorChange = onTrueColorChange,
+                        onSwitchMonitor = onSwitchMonitor,
+                        onSetResolution = onSetResolution,
+                        onRestoreResolution = onRestoreResolution,
+                        onScaleModeChange = onSetScaleMode,
+                        onAdaptiveAntiOcclusionChange = onAdaptiveAntiOcclusionChange,
+                        onEnterMiniWindow = onEnterMiniWindow,
+                        onControlModeChange = onControlModeChange,
+                        onToggleEditLayout = onToggleEditLayout,
+                        onToggleMouseMode = onToggleMouseMode,
+                        onResetZoom = onResetZoom,
+                        onToggleShortcuts = onToggleShortcuts,
+                        onOpacityChange = onOpacityChange,
+                        onScaleChange = onScaleChange,
+                        onInput = onInput,
+                        onOpenUnicodeInput = {
+                            onSetDrawerOpen(false, null)
+                            showUnicodeDialog = true
+                        },
+                        onSendChat = onSendChat,
+                        onToggleAudio = onToggleAudio,
+                        onAudioVolumeChange = onAudioVolumeChange,
+                        onTogglePrivacy = onTogglePrivacy,
+                        onToggleInputLock = onToggleInputLock,
+                        onCopyFromPc = onCopyFromPc,
+                        onPasteToPc = onPasteToPc,
+                        onRefreshFiles = onRefreshFiles,
+                        onPickUploadFile = onPickUploadFile,
+                        onDownloadFile = onDownloadFile,
+                        onSystemAction = onSystemAction,
+                        onDisconnect = onExit
+                    )
                 }
             }
 
@@ -635,7 +699,7 @@ fun RemoteStreamScreen(
                         shape = RoundedCornerShape(24.dp),
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth(0.88f)
+                        modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(0.92f)
                     ) {
                         Column(
                             modifier = Modifier.padding(24.dp),
@@ -679,11 +743,7 @@ fun RemoteStreamScreen(
                                     ),
                                     modifier = Modifier.testTag("error_retry_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text(stringResource(R.string.action_retry))
                                 }
@@ -702,6 +762,65 @@ fun RemoteStreamScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TelemetryLine(text: String, color: Color) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = 10.sp,
+        fontFamily = FontFamily.Monospace,
+        lineHeight = 12.sp,
+        maxLines = 1
+    )
+}
+
+@Composable
+private fun SidebarRailAction(
+    icon: ImageVector,
+    label: String,
+    badgeCount: Int = 0,
+    onClick: () -> Unit,
+    tag: String
+) {
+    Box(
+        modifier = Modifier
+            .size(width = 56.dp, height = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag(tag),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Box {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier.size(21.dp)
+                )
+                if (badgeCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.error)
+                    )
+                }
+            }
+            Text(
+                text = label,
+                fontSize = 9.sp,
+                color = Color.White.copy(alpha = 0.72f),
+                maxLines = 1
+            )
         }
     }
 }

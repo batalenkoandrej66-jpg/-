@@ -18,13 +18,17 @@ enum class ControlMode(val displayName: String) {
 
 enum class StreamQuality(
     val displayName: String,
+    val shortLabel: String,
     val jpegQuality: Int,
-    val maxWidth: Int
+    val maxWidth: Int,
+    val isAuto: Boolean = false
 ) {
-    TURBO("Турбо", 62, 1280),
-    ECO("Экономия", 55, 1080),
-    BALANCED("Чёткий", 74, 1600),
-    ULTRA("Ультра", 88, 1920)
+    AUTO("Авто", "Auto", 76, 1600, isAuto = true),
+    ULTRA_4K("Ультра 4K", "4K", 88, 3840),
+    HIGH_2K("Высокое 2K", "2K", 84, 2560),
+    BALANCED_1080P_HQ("1080p HQ", "1080p HQ", 78, 1920),
+    PERFORMANCE_1080P("Скорость", "1080p", 65, 1280),
+    CUSTOM("Своё", "Custom", 78, 1920)
 }
 
 enum class MouseMode(val displayName: String) {
@@ -48,7 +52,7 @@ data class PcProfileEntity(
     val macAddress: String = "",
     val password: String = "",
     val defaultControlMode: String = ControlMode.GAMEPAD.name,
-    val targetQuality: String = StreamQuality.BALANCED.name,
+    val targetQuality: String = StreamQuality.BALANCED_1080P_HQ.name,
     val targetFps: Int = 120,
     val presetId: Long = 1L,
     val lastConnectedAt: Long = 0L,
@@ -62,7 +66,13 @@ data class PcProfileEntity(
         get() = runCatching { ControlMode.valueOf(defaultControlMode) }.getOrDefault(ControlMode.GAMEPAD)
 
     val qualityEnum: StreamQuality
-        get() = runCatching { StreamQuality.valueOf(targetQuality) }.getOrDefault(StreamQuality.BALANCED)
+        get() = when (targetQuality) {
+            "TURBO", "ECO" -> StreamQuality.PERFORMANCE_1080P
+            "BALANCED" -> StreamQuality.BALANCED_1080P_HQ
+            "ULTRA" -> StreamQuality.HIGH_2K
+            else -> runCatching { StreamQuality.valueOf(targetQuality) }
+                .getOrDefault(StreamQuality.BALANCED_1080P_HQ)
+        }
 
     val displayAddress: String
         get() = if (useTls && port == 443) ipAddress else "$ipAddress:$port"

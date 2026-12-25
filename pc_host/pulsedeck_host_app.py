@@ -7,6 +7,8 @@ PulseDeck PC Host — Desktop GUI Server (Windows / macOS / Linux)
   python pulsedeck_host_app.py
 """
 import asyncio
+import base64
+from collections import deque
 import io
 import json
 import os
@@ -35,6 +37,11 @@ except ImportError as exc:
         "Или запустите start_windows.bat / start_linux_mac.sh"
     )
     sys.exit(1)
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import pulsedeck_tools as ptools  # noqa: E402
 
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0
@@ -274,16 +281,29 @@ def open_windows_firewall_port(port: int) -> tuple[bool, str]:
         return False, f"Ошибка настройки Брандмауэра: {exc}"
 
 
-def list_monitors():
-    """Возвращает список доступных мониторов [(index, label)]."""
+def list_monitors_detailed():
+    """Возвращает подробный список мониторов для Android-клиента."""
     items = []
     try:
         with mss.mss() as sct:
             for idx, mon in enumerate(sct.monitors[1:], start=1):
-                items.append((idx, f"Монитор {idx} ({mon['width']}×{mon['height']})"))
+                items.append({
+                    "index": idx,
+                    "name": f"Экран {idx}",
+                    "width": int(mon["width"]),
+                    "height": int(mon["height"]),
+                })
     except Exception:
         pass
-    return items or [(1, "Основной монитор (1)")]
+    return items or [{"index": 1, "name": "Основной экран", "width": 1920, "height": 1080}]
+
+
+def list_monitors():
+    """Возвращает список доступных мониторов [(index, label)]."""
+    return [
+        (m["index"], f"Монитор {m['index']} ({m['width']}×{m['height']})")
+        for m in list_monitors_detailed()
+    ]
 
 
 def _resolve_vk(key: str):
@@ -506,15 +526,26 @@ class HostServerController:
         self._thread = None
         self._loop = None
         self._stop_event = None
+        self._active_send = None
         self.running = False
 
-    def start(self, port: int, password: str, monitor_idx: int, quality: int, max_width: int, fps: int):
+    def start(
+        self,
+        port: int,
+        password: str,
+        monitor_idx: int,
+        quality: int,
+        max_width: int,
+        fps: int,
+        auto_quality: bool = False,
+        true_color: bool = False,
+    ):
         if self.running:
             return
         self.running = True
         self._thread = threading.Thread(
             target=self._run_loop,
-            args=(port, password, monitor_idx, quality, max_width, fps),
+            args=(port, password, monitor_idx, quality, max_width, fps, auto_quality, true_color),
             daemon=True,
         )
         self._thread.start()
@@ -526,10 +557,37 @@ class HostServerController:
         if self._loop and self._stop_event:
             self._loop.call_soon_threadsafe(self._stop_event.set)
 
+    def send_chat_from_pc(self, text: str) -> bool:
+        sender = self._active_send
+        loop = self._loop
+        if not sender or not loop or loop.is_closed():
+            return False
+        payload = json.dumps({
+            "type": "chat_msg",
+            "sender": "pc",
+            "text": str(text),
+            "ts": int(time.time() * 1000),
+        })
+        try:
+            asyncio.run_coroutine_threadsafe(sender(payload), loop)
+            return True
+        except Exception:
+            return False
+
     def _emit(self, kind: str, payload):
         self.ui_queue.put((kind, payload))
 
-    def _run_loop(self, port: int, password: str, monitor_idx: int, quality: int, max_width: int, fps: int):
+    def _run_loop(
+        self,
+        port: int,
+        password: str,
+        monitor_idx: int,
+        quality: int,
+        max_width: int,
+        fps: int,
+        auto_quality: bool,
+        true_color: bool,
+    ):
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         self._stop_event = asyncio.Event()
@@ -544,7 +602,7 @@ class HostServerController:
                 pass
         try:
             self._loop.run_until_complete(
-                self._serve(port, password, monitor_idx, quality, max_width, fps)
+                self._serve(port, password, monitor_idx, quality, max_width, fps, auto_quality, true_color)
             )
         except OSError as exc:
             self._emit("error", f"Не удалось открыть порт {port}: {exc}")
@@ -558,12 +616,25 @@ class HostServerController:
                     _ct.windll.winmm.timeEndPeriod(1)
                 except Exception:
                     pass
+            self._active_send = None
+            ptools.set_local_input_locked(False)
+            ptools.restore_windows_resolution()
             reset_all_inputs()
             self.running = False
             self._emit("stopped", None)
             self._loop.close()
 
-    async def _serve(self, port: int, password: str, monitor_idx: int, def_q: int, def_w: int, def_fps: int):
+    async def _serve(
+        self,
+        port: int,
+        password: str,
+        monitor_idx: int,
+        def_q: int,
+        def_w: int,
+        def_fps: int,
+        def_auto: bool,
+        def_true_color: bool,
+    ):
         active_clients = 0
 
         async def handle_client(ws, *_args):
@@ -584,31 +655,79 @@ class HostServerController:
             self._emit("clients", active_clients)
             self._emit("log", f"Подключение от {client_ip}")
 
-            cfg = {"quality": def_q, "max_width": def_w, "fps": def_fps}
+            cfg = {
+                "quality": def_q,
+                "max_width": def_w,
+                "fps": def_fps,
+                "auto_quality": def_auto,
+                "true_color": def_true_color,
+            }
+            auto_tiers = [
+                (960, 52),
+                (1280, 62),
+                (1600, 72),
+                (1920, 80),
+            ]
+            auto_state = {"tier": 2, "slow": 0, "fast": 0}
             authed = not bool(password)
+            capture_state = {"idx": monitor_idx, "dirty": False}
             mon_info = {"left": 0, "top": 0, "width": 1920, "height": 1080}
-            try:
-                with mss.mss() as sct_init:
-                    idx_init = monitor_idx if 1 <= monitor_idx < len(sct_init.monitors) else 1
-                    m_init = sct_init.monitors[idx_init]
-                    mon_info = {
-                        "left": m_init["left"],
-                        "top": m_init["top"],
-                        "width": m_init["width"],
-                        "height": m_init["height"],
-                    }
-            except Exception:
-                pass
+
+            def _refresh_mon_info(target_idx: int):
+                try:
+                    with mss.mss() as sct_init:
+                        safe_idx = target_idx if 1 <= target_idx < len(sct_init.monitors) else 1
+                        m_init = sct_init.monitors[safe_idx]
+                        mon_info["left"] = int(m_init["left"])
+                        mon_info["top"] = int(m_init["top"])
+                        mon_info["width"] = int(m_init["width"])
+                        mon_info["height"] = int(m_init["height"])
+                        capture_state["idx"] = safe_idx
+                        capture_state["dirty"] = True
+                except Exception:
+                    pass
+
+            _refresh_mon_info(monitor_idx)
 
             session_stop = threading.Event()
             frame_lock = threading.Lock()
             latest_frame = {"bytes": None, "seq": 0}
             mouse_logged = False
             loop = asyncio.get_running_loop()
+            send_lock = asyncio.Lock()
             frame_ready = asyncio.Event()
-            ack_state = {"enabled": False, "in_flight": 0}
+            ack_state = {"enabled": False, "in_flight": 0, "times": deque(maxlen=16)}
             ack_event = asyncio.Event()
             ack_event.set()
+            input_locked = {"enabled": False}
+            privacy_on = {"enabled": False}
+            upload_state = {"fh": None, "name": "", "path": "", "size": 0}
+
+            async def safe_send(payload):
+                if session_stop.is_set():
+                    return
+                async with send_lock:
+                    await ws.send(payload)
+
+            self._active_send = safe_send
+
+            def _make_ready_payload() -> str:
+                return json.dumps({
+                    "type": "ready",
+                    "host": socket.gethostname(),
+                    "width": mon_info["width"],
+                    "height": mon_info["height"],
+                    "monitor_idx": capture_state["idx"],
+                    "monitors": list_monitors_detailed(),
+                    "resolutions": ptools.list_supported_resolutions(),
+                })
+
+            async def _send_notice(msg_text: str, ok: bool = True):
+                await safe_send(json.dumps({
+                    "type": "system_notice",
+                    "text": msg_text,
+                    "ok": ok,
+                }))
 
             def _notify_loop(ev: asyncio.Event):
                 if not session_stop.is_set() and not loop.is_closed():
@@ -617,27 +736,79 @@ class HostServerController:
                     except RuntimeError:
                         pass
 
+            # Потоковый аудио-захват WASAPI Loopback
+            audio_pending = {"bytes": None}
+            audio_busy = {"active": False}
+
+            async def _flush_audio():
+                try:
+                    pkt = audio_pending["bytes"]
+                    if pkt and not session_stop.is_set():
+                        async with send_lock:
+                            await ws.send(pkt)
+                except Exception:
+                    pass
+                finally:
+                    audio_busy["active"] = False
+
+            def _on_audio_packet(pkt: bytes):
+                if session_stop.is_set() or loop.is_closed() or not authed:
+                    return
+                audio_pending["bytes"] = pkt
+                if not audio_busy["active"]:
+                    audio_busy["active"] = True
+                    try:
+                        asyncio.run_coroutine_threadsafe(_flush_audio(), loop)
+                    except RuntimeError:
+                        audio_busy["active"] = False
+
+            def _on_audio_status(active: bool, message: str):
+                self._emit("audio_status", active)
+                self._emit("log", message)
+                if not session_stop.is_set() and not loop.is_closed():
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            safe_send(json.dumps({
+                                "type": "audio_status",
+                                "enabled": active,
+                                "message": message,
+                            })),
+                            loop,
+                        )
+                    except RuntimeError:
+                        pass
+
+            audio_streamer = ptools.WasapiAudioStreamer(_on_audio_packet, _on_audio_status)
+
             def capture_worker():
-                """Поток захвата: zero-copy, пропуск статичных кадров, чёткий JPEG 4:4:4/4:2:2 и до 120 FPS."""
+                """Поток захвата: zero-copy, пропуск статичных кадров, True Color 4:4:4 и до 144 FPS."""
                 buf = io.BytesIO()
                 seq = 0
                 last_sig = None
                 last_emit_time = 0.0
                 try:
                     with mss.mss() as sct:
-                        idx = monitor_idx if 1 <= monitor_idx < len(sct.monitors) else 1
+                        idx = capture_state["idx"] if 1 <= capture_state["idx"] < len(sct.monitors) else 1
                         mon = sct.monitors[idx]
+                        capture_state["dirty"] = False
                         while not session_stop.is_set() and not self._stop_event.is_set():
                             if not authed:
                                 time.sleep(0.02)
                                 continue
+                            if capture_state["dirty"]:
+                                idx = capture_state["idx"] if 1 <= capture_state["idx"] < len(sct.monitors) else 1
+                                mon = sct.monitors[idx]
+                                capture_state["dirty"] = False
+                                last_sig = None
                             t0 = time.monotonic()
-                            q = cfg["quality"]
-                            mw_target = cfg["max_width"]
+                            if cfg["auto_quality"]:
+                                mw_target, q = auto_tiers[auto_state["tier"]]
+                            else:
+                                q = cfg["quality"]
+                                mw_target = cfg["max_width"]
                             fps_target = cfg["fps"]
 
                             shot = sct.grab(mon)
-                            # Быстрая проверка изменений экрана — не забиваем канал одинаковыми кадрами
                             sig = zlib.crc32(shot.raw[::509])
                             if sig == last_sig and (t0 - last_emit_time) < 0.45:
                                 delay = max(0.001, (1.0 / max(15, fps_target)) - (time.monotonic() - t0))
@@ -653,8 +824,12 @@ class HostServerController:
                                 except TypeError:
                                     img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR)
 
-                            # 4:4:4 для чёткого текста на высоком качестве, 4:2:2 для скорости без мыла
-                            chroma = 0 if q >= 72 else 1
+                            if cfg["true_color"] or q >= 82:
+                                chroma = 0  # 4:4:4 максимальная чёткость текста и цветов
+                            elif q >= 62:
+                                chroma = 1  # 4:2:2 баланс скорости и чёткости
+                            else:
+                                chroma = 2  # 4:2:0 экономия канала
                             buf.seek(0)
                             buf.truncate()
                             img.save(
@@ -682,18 +857,62 @@ class HostServerController:
             capture_thread = threading.Thread(target=capture_worker, daemon=True)
             capture_thread.start()
 
+            def _apply_cfg(src: dict):
+                cfg["quality"] = max(35, min(95, int(src.get("quality", cfg["quality"]))))
+                cfg["max_width"] = max(640, min(3840, int(src.get("max_width", cfg["max_width"]))))
+                cfg["fps"] = max(15, min(144, int(src.get("fps", cfg["fps"]))))
+                if "true_color" in src:
+                    cfg["true_color"] = bool(src.get("true_color"))
+                if "auto_quality" in src:
+                    cfg["auto_quality"] = bool(src.get("auto_quality"))
+
+            def _close_upload():
+                fh = upload_state.get("fh")
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+                upload_state["fh"] = None
+
+            async def _stream_file_download(req_name: str):
+                try:
+                    path = ptools.safe_join_pulsedeck(req_name)
+                    if not os.path.isfile(path):
+                        await _send_notice(f"Файл не найден: {req_name}", ok=False)
+                        return
+                    total = os.path.getsize(path)
+                    fname = os.path.basename(path)
+                    await safe_send(json.dumps({
+                        "type": "file_download_start",
+                        "name": fname,
+                        "size": total,
+                    }))
+                    chunk_size = 48 * 1024
+                    with open(path, "rb") as fh:
+                        while not session_stop.is_set():
+                            chunk = fh.read(chunk_size)
+                            if not chunk:
+                                break
+                            b64 = base64.b64encode(chunk).decode("ascii")
+                            await safe_send(json.dumps({
+                                "type": "file_download_chunk",
+                                "name": fname,
+                                "data": b64,
+                            }))
+                            await asyncio.sleep(0.002)
+                    await safe_send(json.dumps({
+                        "type": "file_download_end",
+                        "name": fname,
+                        "size": total,
+                    }))
+                    self._emit("log", f"Файл отправлен на телефон: {fname} ({total} байт)")
+                except Exception as exc:
+                    await _send_notice(f"Ошибка отправки файла: {exc}", ok=False)
+
             try:
                 if authed:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "ready",
-                                "host": socket.gethostname(),
-                                "width": mon_info["width"],
-                                "height": mon_info["height"],
-                            }
-                        )
-                    )
+                    await safe_send(_make_ready_payload())
 
                 async def recv_loop():
                     nonlocal authed, mouse_logged
@@ -706,47 +925,189 @@ class HostServerController:
                             ack_state["enabled"] = True
                             if ack_state["in_flight"] > 0:
                                 ack_state["in_flight"] -= 1
+                            if ack_state["times"]:
+                                sent_t = ack_state["times"].popleft()
+                                rtt_ms = (time.monotonic() - sent_t) * 1000.0
+                                if cfg["auto_quality"]:
+                                    if rtt_ms > 180.0:
+                                        auto_state["slow"] += 1
+                                        auto_state["fast"] = 0
+                                        if auto_state["slow"] >= 3 and auto_state["tier"] > 0:
+                                            auto_state["tier"] -= 1
+                                            auto_state["slow"] = 0
+                                    elif rtt_ms < 60.0:
+                                        auto_state["fast"] += 1
+                                        auto_state["slow"] = 0
+                                        if auto_state["fast"] >= 12 and auto_state["tier"] < len(auto_tiers) - 1:
+                                            auto_state["tier"] += 1
+                                            auto_state["fast"] = 0
                             ack_event.set()
                         elif t == "ping":
-                            await ws.send(json.dumps({"type": "pong", "ts": msg.get("ts", 0)}))
+                            await safe_send(json.dumps({"type": "pong", "ts": msg.get("ts", 0)}))
                         elif t == "hello":
                             if password and msg.get("password", "") != password:
-                                await ws.send(
-                                    json.dumps(
-                                        {"type": "error", "message": "Неверный пароль хоста"}
-                                    )
-                                )
+                                await safe_send(json.dumps({"type": "error", "message": "Неверный пароль хоста"}))
                                 self._emit("log", f"Отказ {client_ip}: неверный пароль")
                                 await ws.close()
                                 return
+                            _apply_cfg(msg)
                             if not authed:
                                 authed = True
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "ready",
-                                            "host": socket.gethostname(),
-                                            "width": mon_info["width"],
-                                            "height": mon_info["height"],
-                                        }
-                                    )
-                                )
-                            cfg["quality"] = max(40, min(95, int(msg.get("quality", cfg["quality"]))))
-                            cfg["max_width"] = max(640, min(3840, int(msg.get("max_width", cfg["max_width"]))))
-                            cfg["fps"] = max(15, min(120, int(msg.get("fps", cfg["fps"]))))
+                                await safe_send(_make_ready_payload())
                             self._emit(
                                 "log",
-                                f"Клиент {client_ip} готов: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS",
+                                f"Клиент {client_ip}: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS"
+                                + (" [Авто]" if cfg["auto_quality"] else "")
+                                + (" [4:4:4]" if cfg["true_color"] else ""),
                             )
                         elif t == "config":
-                            cfg["quality"] = max(40, min(95, int(msg.get("quality", cfg["quality"]))))
-                            cfg["max_width"] = max(640, min(3840, int(msg.get("max_width", cfg["max_width"]))))
-                            cfg["fps"] = max(15, min(120, int(msg.get("fps", cfg["fps"]))))
+                            _apply_cfg(msg)
                             self._emit(
                                 "log",
-                                f"Поток обновлён: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS",
+                                f"Поток: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS"
+                                + (" [Авто]" if cfg["auto_quality"] else "")
+                                + (" [4:4:4]" if cfg["true_color"] else ""),
                             )
-                        elif authed:
+                        elif not authed:
+                            continue
+                        elif t == "switch_monitor":
+                            req_idx = int(msg.get("index", 1))
+                            _refresh_mon_info(req_idx)
+                            await safe_send(_make_ready_payload())
+                            await _send_notice(f"Переключено на экран {capture_state['idx']} ({mon_info['width']}×{mon_info['height']})")
+                        elif t == "set_resolution":
+                            w = int(msg.get("width", 1920))
+                            h = int(msg.get("height", 1080))
+                            ok, note = ptools.set_windows_resolution(w, h)
+                            if ok:
+                                time.sleep(0.25)
+                                _refresh_mon_info(capture_state["idx"])
+                                await safe_send(_make_ready_payload())
+                            await _send_notice(note, ok=ok)
+                            self._emit("log", note)
+                        elif t == "restore_resolution":
+                            ok = ptools.restore_windows_resolution()
+                            if ok:
+                                time.sleep(0.25)
+                                _refresh_mon_info(capture_state["idx"])
+                                await safe_send(_make_ready_payload())
+                            await _send_notice(
+                                "Родное разрешение ПК восстановлено" if ok else "Разрешение не менялось",
+                                ok=ok,
+                            )
+                        elif t == "clipboard_get":
+                            clip = ptools.get_clipboard_text()
+                            await safe_send(json.dumps({"type": "clipboard_data", "text": clip}))
+                        elif t == "clipboard_set":
+                            val = str(msg.get("text", ""))
+                            ok = ptools.set_clipboard_text(val)
+                            await _send_notice("Буфер обмена ПК обновлён" if ok else "Не удалось записать буфер ПК", ok=ok)
+                        elif t == "text_unicode":
+                            val = str(msg.get("value", ""))
+                            if val:
+                                ptools.set_clipboard_text(val)
+                                time.sleep(0.025)
+                                if _USER32 is not None:
+                                    _native_key_state("ctrl", True)
+                                    _native_key_state("v", True)
+                                    time.sleep(0.02)
+                                    _native_key_state("v", False)
+                                    _native_key_state("ctrl", False)
+                                else:
+                                    pyautogui.hotkey("ctrl", "v")
+                        elif t == "chat_msg":
+                            txt = str(msg.get("text", "")).strip()
+                            if txt:
+                                ts = int(msg.get("ts", time.time() * 1000))
+                                self._emit("chat_in", {"text": txt, "ts": ts, "from": client_ip})
+                        elif t == "file_list":
+                            await safe_send(json.dumps({
+                                "type": "file_list_data",
+                                "files": ptools.list_shared_files(),
+                                "folder": ptools.get_pulsedeck_dir(),
+                            }))
+                        elif t == "file_upload_start":
+                            _close_upload()
+                            try:
+                                fname = ptools.safe_filename(msg.get("name", "upload.bin"))
+                                path = ptools.safe_join_pulsedeck(fname)
+                                upload_state["fh"] = open(path, "wb")
+                                upload_state["name"] = fname
+                                upload_state["path"] = path
+                                upload_state["size"] = 0
+                            except Exception as exc:
+                                await _send_notice(f"Ошибка приёма файла: {exc}", ok=False)
+                        elif t == "file_upload_chunk":
+                            fh = upload_state.get("fh")
+                            b64 = msg.get("data", "")
+                            if fh is not None and b64:
+                                try:
+                                    chunk = base64.b64decode(b64)
+                                    fh.write(chunk)
+                                    upload_state["size"] += len(chunk)
+                                except Exception as exc:
+                                    _close_upload()
+                                    await _send_notice(f"Ошибка записи файла: {exc}", ok=False)
+                        elif t == "file_upload_end":
+                            if upload_state.get("fh") is not None:
+                                fname = upload_state["name"]
+                                sz = upload_state["size"]
+                                _close_upload()
+                                self._emit("log", f"Файл получен от телефона: {fname} ({sz} байт)")
+                                await safe_send(json.dumps({
+                                    "type": "file_upload_done",
+                                    "name": fname,
+                                    "size": sz,
+                                }))
+                                await safe_send(json.dumps({
+                                    "type": "file_list_data",
+                                    "files": ptools.list_shared_files(),
+                                    "folder": ptools.get_pulsedeck_dir(),
+                                }))
+                                await _send_notice(f"Файл сохранён: {fname}")
+                        elif t == "file_download_request":
+                            req_name = str(msg.get("name", ""))
+                            asyncio.create_task(_stream_file_download(req_name))
+                        elif t == "audio_toggle":
+                            enable = bool(msg.get("enabled", False))
+                            if enable:
+                                audio_streamer.start()
+                            else:
+                                audio_streamer.stop()
+                        elif t == "privacy_toggle":
+                            enable = bool(msg.get("enabled", False))
+                            privacy_on["enabled"] = enable
+                            self._emit("privacy", enable)
+                            await safe_send(json.dumps({"type": "privacy_status", "enabled": enable}))
+                            await _send_notice("Чёрный экран приватности включён" if enable else "Экран ПК снова виден")
+                        elif t == "input_lock_toggle":
+                            enable = bool(msg.get("enabled", False))
+                            ok, note = ptools.set_local_input_locked(enable)
+                            actual = enable if ok else input_locked["enabled"]
+                            if ok:
+                                input_locked["enabled"] = enable
+                            self._emit("input_lock_status", actual)
+                            await safe_send(json.dumps({"type": "input_lock_status", "enabled": actual}))
+                            await _send_notice(note, ok=ok)
+                        elif t == "system_action":
+                            act = str(msg.get("action", "")).lower().strip()
+                            if act == "minimize_all":
+                                handle_input_event({"type": "shortcut", "keys": ["win", "d"]}, mon_info["left"], mon_info["top"], mon_info["width"], mon_info["height"])
+                                await _send_notice("Показан рабочий стол (Win+D)")
+                            elif act == "alt_tab":
+                                handle_input_event({"type": "shortcut", "keys": ["alt", "tab"]}, mon_info["left"], mon_info["top"], mon_info["width"], mon_info["height"])
+                                await _send_notice("Переключение окон (Alt+Tab)")
+                            else:
+                                ok, note = ptools.run_system_command(act, mon_info, mss, Image)
+                                await _send_notice(note, ok=ok)
+                                self._emit("log", note)
+                                if act == "screenshot" and ok:
+                                    await safe_send(json.dumps({
+                                        "type": "file_list_data",
+                                        "files": ptools.list_shared_files(),
+                                        "folder": ptools.get_pulsedeck_dir(),
+                                    }))
+                        else:
                             if not mouse_logged and t in ("mouse_abs", "mouse_rel", "mouse_btn", "mouse_click"):
                                 mouse_logged = True
                                 self._emit("log", "Управление мышью активно")
@@ -764,7 +1125,6 @@ class HostServerController:
                     fps_t0 = time.monotonic()
                     max_in_flight = 2
                     while not self._stop_event.is_set() and not session_stop.is_set():
-                        # Не переполняем сетевую очередь: максимум 2 неподтверждённых кадра
                         if ack_state["enabled"] and ack_state["in_flight"] >= max_in_flight:
                             ack_event.clear()
                             try:
@@ -785,7 +1145,8 @@ class HostServerController:
                         last_sent_seq = seq
                         if ack_state["enabled"]:
                             ack_state["in_flight"] += 1
-                        await ws.send(data)
+                            ack_state["times"].append(time.monotonic())
+                        await safe_send(data)
 
                         frame_count += 1
                         now = time.monotonic()
@@ -811,6 +1172,16 @@ class HostServerController:
                 self._emit("log", f"Сессия {client_ip} завершена: {exc}")
             finally:
                 session_stop.set()
+                if self._active_send is safe_send:
+                    self._active_send = None
+                audio_streamer.stop()
+                _close_upload()
+                if privacy_on["enabled"]:
+                    self._emit("privacy", False)
+                if input_locked["enabled"]:
+                    ptools.set_local_input_locked(False)
+                    self._emit("input_lock_status", False)
+                ptools.restore_windows_resolution()
                 reset_all_inputs()
                 active_clients = max(0, active_clients - 1)
                 self._emit("clients", active_clients)
@@ -1087,11 +1458,20 @@ class PulseDeckHostApp:
         self.port_var = tk.StringVar(value="8765")
         self.password_var = tk.StringVar(value="")
         self.monitor_var = tk.StringVar(value=self.monitors[0][1])
-        self.quality_var = tk.StringVar(value="Баланс (1600px, Q74 — чёткий)")
+        self.quality_var = tk.StringVar(value="Баланс 1080p HQ (1920px, Q78)")
         self.fps_var = tk.StringVar(value="120")
         self.status_var = tk.StringVar(value="ОСТАНОВЛЕН")
         self.clients_var = tk.StringVar(value="0")
         self.actual_fps_var = tk.StringVar(value="0 FPS")
+        self.tools_status_var = tk.StringVar(value="Звук: выкл • Приватность: выкл • Ввод: открыт")
+        self._audio_active = False
+        self._privacy_active = False
+        self._input_locked = False
+        self._privacy_win = None
+        self._chat_win = None
+        self._chat_text = None
+        self._chat_history: list[tuple[str, str]] = []
+        self._chat_unread = 0
 
         self._build_styles()
         self._build_ui()
@@ -1356,26 +1736,67 @@ class PulseDeckHostApp:
         self.fps_combo = ttk.Combobox(
             grid,
             textvariable=self.fps_var,
-            values=["30", "60", "90", "120"],
+            values=["30", "60", "90", "120", "144"],
             state="readonly",
         )
         self.fps_combo.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=(3, 10), ipady=3)
 
-        tk.Label(grid, text="Качество потока", font=("Segoe UI", 9), fg=self.MUTED, bg=self.CARD).grid(
+        tk.Label(grid, text="Качество потока (все режимы бесплатны)", font=("Segoe UI", 9), fg=self.MUTED, bg=self.CARD).grid(
             row=4, column=0, columnspan=2, sticky="w"
         )
         self.quality_combo = ttk.Combobox(
             grid,
             textvariable=self.quality_var,
             values=[
-                "Турбо (1280px, Q62 — HD быстро)",
-                "Экономия (1080px, Q55)",
-                "Баланс (1600px, Q74 — чёткий)",
-                "Ультра (1920px, Q88 — макс. чёткость)",
+                "Авто (адаптивное качество)",
+                "Ультра 4K (3840px, Q88)",
+                "Высокое 2K (2560px, Q84)",
+                "Баланс 1080p HQ (1920px, Q78)",
+                "Скорость 1080p (1280px, Q65)",
+                "Своё (настраивается с телефона)",
             ],
             state="readonly",
         )
         self.quality_combo.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(3, 4), ipady=3)
+
+        tools_bar = tk.Frame(cfg_card, bg=self.CARD)
+        tools_bar.pack(fill="x", pady=(8, 0))
+
+        self.chat_btn = tk.Button(
+            tools_bar,
+            text="💬  Чат с телефоном",
+            command=self._open_chat_window,
+            font=("Segoe UI", 9, "bold"),
+            bg=self.CARD_ALT,
+            fg=self.CYAN,
+            relief="flat",
+            padx=10,
+            pady=5,
+            cursor="hand2",
+        )
+        self.chat_btn.pack(side="left", padx=(0, 8))
+
+        folder_btn = tk.Button(
+            tools_bar,
+            text="📁  Папка PulseDeck",
+            command=self._open_shared_folder,
+            font=("Segoe UI", 9),
+            bg=self.CARD_ALT,
+            fg=self.TEXT,
+            relief="flat",
+            padx=10,
+            pady=5,
+            cursor="hand2",
+        )
+        folder_btn.pack(side="left")
+
+        tk.Label(
+            cfg_card,
+            textvariable=self.tools_status_var,
+            font=("Consolas", 8),
+            fg=self.MUTED,
+            bg=self.CARD,
+        ).pack(anchor="w", pady=(6, 0))
 
         # Start / Stop button
         self.toggle_btn = tk.Button(
@@ -1531,13 +1952,154 @@ class PulseDeckHostApp:
 
     def _parse_quality(self):
         val = self.quality_var.get()
-        if "Турбо" in val:
-            return 62, 1280
-        if "Экономия" in val:
-            return 55, 1080
-        if "Ультра" in val:
-            return 88, 1920
-        return 74, 1600
+        if "Авто" in val:
+            return 76, 1600, True
+        if "4K" in val:
+            return 88, 3840, False
+        if "2K" in val:
+            return 84, 2560, False
+        if "Скорость" in val:
+            return 65, 1280, False
+        return 78, 1920, False
+
+    def _update_tools_status(self):
+        a = "вкл" if self._audio_active else "выкл"
+        p = "вкл" if self._privacy_active else "выкл"
+        l = "блок" if self._input_locked else "открыт"
+        self.tools_status_var.set(f"Звук: {a} • Приватность: {p} • Ввод: {l}")
+
+    def _set_privacy_curtain(self, enable: bool):
+        self._privacy_active = enable
+        self._update_tools_status()
+        if enable:
+            if self._privacy_win is not None and self._privacy_win.winfo_exists():
+                return
+            win = tk.Toplevel(self.root)
+            win.title("PulseDeck Privacy Screen")
+            win.configure(bg="#000000")
+            win.attributes("-topmost", True)
+            try:
+                win.overrideredirect(True)
+                sw = win.winfo_screenwidth()
+                sh = win.winfo_screenheight()
+                win.geometry(f"{sw}x{sh}+0+0")
+            except Exception:
+                pass
+            lbl = tk.Label(
+                win,
+                text="Экран скрыт PulseDeck\n(нажмите Esc на ПК, чтобы показать снова)",
+                fg="#222222",
+                bg="#000000",
+                font=("Segoe UI", 14),
+            )
+            lbl.pack(expand=True)
+            win.bind("<Escape>", lambda _e: self._set_privacy_curtain(False))
+            win.update_idletasks()
+            if _IS_WIN:
+                try:
+                    import ctypes as _ct
+
+                    hwnd = _ct.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+                    # WDA_EXCLUDEFROMCAPTURE = 0x00000011 — монитор чёрный, захват mss видит рабочий стол
+                    _ct.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+                except Exception:
+                    pass
+            self._privacy_win = win
+        else:
+            if self._privacy_win is not None:
+                try:
+                    self._privacy_win.destroy()
+                except Exception:
+                    pass
+                self._privacy_win = None
+
+    def _open_shared_folder(self):
+        folder = ptools.get_pulsedeck_dir()
+        try:
+            if _IS_WIN:
+                os.startfile(folder)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+        except Exception as exc:
+            messagebox.showinfo("Папка PulseDeck", f"Путь: {folder}\n({exc})")
+
+    def _open_chat_window(self):
+        self._chat_unread = 0
+        self.chat_btn.config(text="💬  Чат с телефоном")
+        if self._chat_win is not None and self._chat_win.winfo_exists():
+            self._chat_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("PulseDeck — Чат с телефоном")
+        win.geometry("420x380")
+        win.configure(bg=self.BG)
+
+        txt = tk.Text(
+            win,
+            bg=self.CARD,
+            fg=self.TEXT,
+            font=("Segoe UI", 10),
+            relief="flat",
+            wrap="word",
+            state="disabled",
+            padx=10,
+            pady=8,
+        )
+        txt.pack(fill="both", expand=True, padx=12, pady=(12, 8))
+        self._chat_text = txt
+        for who, msg in self._chat_history:
+            self._append_chat_line(who, msg)
+
+        entry_row = tk.Frame(win, bg=self.BG)
+        entry_row.pack(fill="x", padx=12, pady=(0, 12))
+        entry_var = tk.StringVar()
+        entry = tk.Entry(
+            entry_row,
+            textvariable=entry_var,
+            bg=self.CARD_ALT,
+            fg=self.TEXT,
+            insertbackground=self.CYAN,
+            font=("Segoe UI", 10),
+            relief="flat",
+        )
+        entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
+
+        def _send(_e=None):
+            val = entry_var.get().strip()
+            if not val:
+                return
+            if self.server.send_chat_from_pc(val):
+                self._chat_history.append(("Вы (ПК)", val))
+                self._append_chat_line("Вы (ПК)", val)
+                entry_var.set("")
+            else:
+                messagebox.showinfo("Чат", "Телефон сейчас не подключён.")
+
+        entry.bind("<Return>", _send)
+        tk.Button(
+            entry_row,
+            text="Отправить",
+            command=_send,
+            bg=self.CYAN,
+            fg=self.BG,
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right")
+        self._chat_win = win
+
+    def _append_chat_line(self, who: str, msg: str):
+        txt = self._chat_text
+        if txt is None or not txt.winfo_exists():
+            return
+        txt.config(state="normal")
+        txt.insert("end", f"{who}: {msg}\n")
+        txt.see("end")
+        txt.config(state="disabled")
 
     def _toggle_tunnel(self):
         if self.tunnel.running:
@@ -1617,11 +2179,11 @@ class PulseDeckHostApp:
         password = self.password_var.get()
         mon_label = self.monitor_var.get()
         mon_idx = next((idx for idx, lbl in self.monitors if lbl == mon_label), 1)
-        quality, max_width = self._parse_quality()
-        fps = int(self.fps_var.get() or "60")
+        quality, max_width, auto_q = self._parse_quality()
+        fps = int(self.fps_var.get() or "120")
 
         self.addr_label.config(text=f"{self.local_ip}:{port}")
-        self.server.start(port, password, mon_idx, quality, max_width, fps)
+        self.server.start(port, password, mon_idx, quality, max_width, fps, auto_quality=auto_q)
         self.toggle_btn.config(text="■  Остановить сервер", bg=self.ERROR, fg=self.TEXT)
         self.port_entry.config(state="disabled")
         self.pass_entry.config(state="disabled")
@@ -1677,6 +2239,23 @@ class PulseDeckHostApp:
                     if not self.tunnel.running:
                         self.tunnel_url_var.set("Туннель выключен — нажмите кнопку выше для доступа через 4G/5G")
                         self.tunnel_url_entry.config(fg=self.MUTED)
+                elif kind == "audio_status":
+                    self._audio_active = bool(payload)
+                    self._update_tools_status()
+                elif kind == "privacy":
+                    self._set_privacy_curtain(bool(payload))
+                elif kind == "input_lock_status":
+                    self._input_locked = bool(payload)
+                    self._update_tools_status()
+                elif kind == "chat_in":
+                    msg_text = str(payload.get("text", ""))
+                    self._chat_history.append(("Телефон", msg_text))
+                    if self._chat_win is not None and self._chat_win.winfo_exists():
+                        self._append_chat_line("Телефон", msg_text)
+                    else:
+                        self._chat_unread += 1
+                        self.chat_btn.config(text=f"💬  Чат ({self._chat_unread})")
+                    self._append_log(f"Сообщение из чата: {msg_text}")
                 elif kind == "log":
                     self._append_log(str(payload))
                 elif kind == "error":
@@ -1687,6 +2266,9 @@ class PulseDeckHostApp:
         self.root.after(120, self._poll_queue)
 
     def _on_close(self):
+        self._set_privacy_curtain(False)
+        ptools.set_local_input_locked(False)
+        ptools.restore_windows_resolution()
         self.tunnel.stop()
         self.server.stop()
         reset_all_inputs()

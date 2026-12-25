@@ -35,6 +35,70 @@ enum class SystemShortcut(val label: String, val keys: List<String>, val vncKeys
     CTRL_ALT_DEL("Ctrl+Alt+Del", listOf("ctrl", "alt", "delete"), listOf(0xFFE3, 0xFFE9, 0xFFFF))
 }
 
+data class RemoteMonitor(
+    val index: Int,
+    val name: String,
+    val width: Int,
+    val height: Int
+) {
+    val label: String get() = "$name ($width×$height)"
+}
+
+data class RemoteResolution(
+    val width: Int,
+    val height: Int,
+    val label: String
+)
+
+data class RemoteFileEntry(
+    val name: String,
+    val sizeBytes: Long,
+    val modifiedMs: Long
+)
+
+data class ChatMessage(
+    val id: String,
+    val fromPhone: Boolean,
+    val text: String,
+    val timestampMs: Long
+)
+
+data class FileTransferProgress(
+    val fileName: String,
+    val isUpload: Boolean,
+    val transferredBytes: Long,
+    val totalBytes: Long,
+    val active: Boolean
+)
+
+enum class RemoteSystemAction(val actionKey: String, val label: String) {
+    TASKMGR("taskmgr", "Диспетчер задач"),
+    LOCK("lock", "Блокировать экран"),
+    MINIMIZE_ALL("minimize_all", "Рабочий стол"),
+    ALT_TAB("alt_tab", "Все окна"),
+    SCREENSHOT("screenshot", "Скриншот на ПК"),
+    SLEEP("sleep", "Сон"),
+    REBOOT("reboot", "Перезагрузка"),
+    SHUTDOWN("shutdown", "Выключение")
+}
+
+sealed interface RemoteSessionEvent {
+    data class HostCapabilities(
+        val monitorIdx: Int,
+        val monitors: List<RemoteMonitor>,
+        val resolutions: List<RemoteResolution>
+    ) : RemoteSessionEvent
+    data class ClipboardReceived(val text: String) : RemoteSessionEvent
+    data class ChatReceived(val message: ChatMessage) : RemoteSessionEvent
+    data class FileListReceived(val files: List<RemoteFileEntry>, val folder: String) : RemoteSessionEvent
+    data class FileDownloadReady(val fileName: String, val bytes: ByteArray) : RemoteSessionEvent
+    data class FileProgress(val progress: FileTransferProgress) : RemoteSessionEvent
+    data class AudioStatus(val enabled: Boolean, val message: String) : RemoteSessionEvent
+    data class PrivacyStatus(val enabled: Boolean) : RemoteSessionEvent
+    data class InputLockStatus(val enabled: Boolean) : RemoteSessionEvent
+    data class SystemNotice(val text: String, val ok: Boolean) : RemoteSessionEvent
+}
+
 sealed interface RemoteInputEvent {
     data class MouseMoveAbsolute(val normX: Float, val normY: Float) : RemoteInputEvent
     data class MouseMoveRelative(val dx: Float, val dy: Float) : RemoteInputEvent
@@ -47,6 +111,25 @@ sealed interface RemoteInputEvent {
     data class GamepadTrigger(val side: String, val value: Float) : RemoteInputEvent
     data class ShortcutCombo(val shortcut: SystemShortcut) : RemoteInputEvent
     data class TextInput(val text: String) : RemoteInputEvent
-    data class ConfigUpdate(val jpegQuality: Int, val maxWidth: Int, val targetFps: Int) : RemoteInputEvent
+    data class TextUnicode(val text: String) : RemoteInputEvent
+    data class ConfigUpdate(
+        val jpegQuality: Int,
+        val maxWidth: Int,
+        val targetFps: Int,
+        val trueColor: Boolean = false,
+        val autoQuality: Boolean = false
+    ) : RemoteInputEvent
+    data class SwitchMonitor(val index: Int) : RemoteInputEvent
+    data class SetResolution(val width: Int, val height: Int) : RemoteInputEvent
+    data object RestoreResolution : RemoteInputEvent
+    data object RequestClipboard : RemoteInputEvent
+    data class SendClipboard(val text: String) : RemoteInputEvent
+    data class SendChatMessage(val text: String) : RemoteInputEvent
+    data object RequestFileList : RemoteInputEvent
+    data class RequestFileDownload(val fileName: String) : RemoteInputEvent
+    data class ToggleAudio(val enabled: Boolean) : RemoteInputEvent
+    data class TogglePrivacy(val enabled: Boolean) : RemoteInputEvent
+    data class ToggleInputLock(val enabled: Boolean) : RemoteInputEvent
+    data class SystemCommand(val action: RemoteSystemAction) : RemoteInputEvent
     data object ResetAll : RemoteInputEvent
 }

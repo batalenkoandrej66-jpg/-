@@ -174,7 +174,7 @@ fun AddEditPcDialog(
     var password by remember { mutableStateOf(initial?.password ?: "") }
     var mac by remember { mutableStateOf(initial?.macAddress ?: "") }
     var defaultMode by remember { mutableStateOf(initial?.defaultModeEnum ?: ControlMode.GAMEPAD) }
-    var quality by remember { mutableStateOf(initial?.qualityEnum ?: StreamQuality.BALANCED) }
+    var quality by remember { mutableStateOf(initial?.qualityEnum ?: StreamQuality.BALANCED_1080P_HQ) }
     var targetFps by remember { mutableIntStateOf(initial?.targetFps ?: 120) }
     var useTls by remember { mutableStateOf(initial?.useTls ?: false) }
     var selectedPresetId by remember {
@@ -414,7 +414,9 @@ fun AddEditPcDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     StreamQuality.entries.forEach { q ->
@@ -441,7 +443,7 @@ fun AddEditPcDialog(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(30, 60, 90, 120).forEach { fps ->
+                    listOf(30, 60, 90, 120, 144).forEach { fps ->
                         FilterChip(
                             selected = targetFps == fps,
                             onClick = { targetFps = fps },
