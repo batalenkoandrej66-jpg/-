@@ -71,8 +71,19 @@ class PulseDeckWsClient(
         measuredLatencyMs.set(-1)
         lastFpsTickMs.set(System.currentTimeMillis())
 
-        val endpoint = "ws://${profile.ipAddress.trim()}:${profile.port}/stream"
-        _state.value = RemoteSessionState.Connecting("${profile.ipAddress}:${profile.port}")
+        val (cleanHost, parsedPort) = NetworkValidators.sanitizeHostAndPort(profile.ipAddress, profile.port)
+        val effectivePort = parsedPort ?: profile.port
+
+        if (cleanHost.equals("127.0.0.1", ignoreCase = true) || cleanHost.equals("localhost", ignoreCase = true)) {
+            _state.value = RemoteSessionState.Error(
+                title = "Указан локальный адрес телефона",
+                message = "Адрес $cleanHost указывает на сам телефон, а не на ПК.\n\nОткройте PulseDeckHost.exe на компьютере и введите его реальный Wi-Fi / Ethernet IP (например, 192.168.1.42)."
+            )
+            return
+        }
+
+        val endpoint = "ws://$cleanHost:$effectivePort/stream"
+        _state.value = RemoteSessionState.Connecting("$cleanHost:$effectivePort")
 
         val request = Request.Builder()
             .url(endpoint)
@@ -120,13 +131,14 @@ class PulseDeckWsClient(
                 if (!closedByClient) {
                     val friendly = when {
                         t.message?.contains("refused", ignoreCase = true) == true ->
-                            "Порт ${profile.port} закрыт или хост-скрипт PulseDeck не запущен на ПК."
+                            "ПК отклонил подключение на порту $effectivePort.\n\n1. Убедитесь, что в PulseDeckHost.exe нажато «Запустить сервер».\n2. Проверьте, что вы ввели IP компьютера, а НЕ IP телефона.\n3. Нажмите в программе на ПК «Открыть порт в Брандмауэре»."
                         t.message?.contains("timed out", ignoreCase = true) == true ->
-                            "Таймаут подключения. Проверьте IP-адрес, Wi-Fi сеть и брандмауэр ПК."
-                        t.message?.contains("No route", ignoreCase = true) == true ->
-                            "ПК недоступен в текущей сети. Убедитесь, что телефон и ПК в одной сети."
+                            "Таймаут подключения к $cleanHost:$effectivePort.\n\n1. Телефон и ПК должны быть в ОДНОЙ Wi-Fi сети (отключите мобильный интернет 4G/5G).\n2. На ПК нажмите «Открыть порт в Брандмауэре».\n3. Для игры через интернет используйте VPN (Tailscale / Radmin / ZeroTier)."
+                        t.message?.contains("No route", ignoreCase = true) == true ||
+                            t.message?.contains("ENETUNREACH", ignoreCase = true) == true ->
+                            "ПК недоступен из текущей сети.\n\nПодключите телефон к тому же Wi-Fi роутеру, что и компьютер, или используйте VPN (Tailscale / ZeroTier)."
                         else ->
-                            t.localizedMessage ?: "Не удалось подключиться к ${profile.ipAddress}:${profile.port}."
+                            t.localizedMessage ?: "Не удалось подключиться к $cleanHost:$effectivePort."
                     }
                     _state.value = RemoteSessionState.Error(
                         title = "Нет соединения с ПК",

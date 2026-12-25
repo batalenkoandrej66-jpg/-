@@ -310,7 +310,7 @@ private fun HeroDeckHeader(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     StatusPill(
-                        label = localIp?.let { "LAN • $it" } ?: "Wi-Fi не найден",
+                        label = localIp?.let { "IP телефона: $it" } ?: "Wi-Fi не найден",
                         color = if (localIp != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (profileCount > 0) {

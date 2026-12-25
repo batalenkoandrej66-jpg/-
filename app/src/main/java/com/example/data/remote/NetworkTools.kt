@@ -47,6 +47,24 @@ object NetworkValidators {
         if (trimmed.isEmpty()) return true // optional field
         return macRegex.matches(trimmed)
     }
+
+    /**
+     * Strips ws://, wss://, http://, https://, paths, and splits accidental IP:PORT input.
+     */
+    fun sanitizeHostAndPort(rawInput: String, fallbackPort: Int? = null): Pair<String, Int?> {
+        var s = rawInput.trim()
+            .removePrefix("ws://")
+            .removePrefix("wss://")
+            .removePrefix("http://")
+            .removePrefix("https://")
+        s = s.substringBefore("/").substringBefore("?").trim()
+        if (s.contains(":") && s.count { it == ':' } == 1) {
+            val hostPart = s.substringBefore(":").trim()
+            val portPart = s.substringAfter(":").filter(Char::isDigit).toIntOrNull()
+            return hostPart to (portPart?.takeIf { it in 1..65535 } ?: fallbackPort)
+        }
+        return s to fallbackPort
+    }
 }
 
 class NetworkTools(private val context: Context) {

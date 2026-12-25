@@ -281,14 +281,21 @@ fun AddEditPcDialog(
                 ) {
                     OutlinedTextField(
                         value = ip,
-                        onValueChange = {
-                            ip = it.trim()
+                        onValueChange = { raw ->
+                            val (cleanHost, parsedPort) = NetworkValidators.sanitizeHostAndPort(raw)
+                            ip = cleanHost
+                            if (parsedPort != null) {
+                                port = parsedPort.toString()
+                                portError = null
+                            }
                             ipError = null
                         },
                         label = { Text(stringResource(R.string.field_ip_address)) },
-                        placeholder = { Text("192.168.1.100") },
+                        placeholder = { Text("192.168.1.42") },
                         isError = ipError != null,
-                        supportingText = ipError?.let { { Text(it) } },
+                        supportingText = {
+                            Text(ipError ?: "IP компьютера из PulseDeckHost.exe (не IP телефона)")
+                        },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.labelMedium,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
