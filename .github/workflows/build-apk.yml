@@ -25,18 +25,20 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: tools platform-tools
+          packages: platform-tools
 
       - name: Accept Android SDK licenses and install Android 37.0 SDK
         run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Using SDK_DIR=$SDK_DIR"
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "platform-tools" "build-tools;37.0.0" "platforms;android-37.0" || \
             sdkmanager --channel=1 --install "platform-tools" "build-tools;37.0.0" "platforms;android-37.0" || \
             sdkmanager --channel=2 --install "platform-tools" "build-tools;37.0.0" "platforms;android-37.0" || true
           echo "Installed platforms:"
-          ls -la "$ANDROID_HOME/platforms/" || true
+          ls -la "$SDK_DIR/platforms/" || true
           echo "Installed build-tools:"
-          ls -la "$ANDROID_HOME/build-tools/" || true
+          ls -la "$SDK_DIR/build-tools/" || true
 
       - name: Ensure debug.keystore exists
         run: |
