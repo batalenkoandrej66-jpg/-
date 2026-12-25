@@ -325,10 +325,18 @@ class VncRfbClient : RemoteClient {
                 }
                 sendPointer(dout, pointerX, pointerY, buttonMask)
             }
+            is RemoteInputEvent.MouseClick -> {
+                sendPointer(dout, pointerX, pointerY, buttonMask or event.button.vncMask)
+                sendPointer(dout, pointerX, pointerY, buttonMask)
+            }
             is RemoteInputEvent.MouseScroll -> {
                 val mask = if (event.deltaY > 0f) 8 else 16
                 sendPointer(dout, pointerX, pointerY, buttonMask or mask)
                 sendPointer(dout, pointerX, pointerY, buttonMask)
+            }
+            is RemoteInputEvent.KeyState -> {
+                val keysym = keyNameToKeysym(event.key) ?: return
+                sendKey(dout, keysym, event.pressed)
             }
             is RemoteInputEvent.GamepadButtonState -> {
                 val keysym = gamepadButtonToKeysym(event.button) ?: return
@@ -356,6 +364,27 @@ class VncRfbClient : RemoteClient {
             else -> {
                 // Sticks/triggers/dynamic config aren't natively part of raw RFB 3.8
             }
+        }
+    }
+
+    private fun keyNameToKeysym(name: String): Int? = when (name.lowercase().trim()) {
+        "space" -> 0x0020
+        "enter", "return" -> 0xFF0D
+        "esc", "escape" -> 0xFF1B
+        "tab" -> 0xFF09
+        "shift" -> 0xFFE1
+        "ctrl", "control" -> 0xFFE3
+        "alt" -> 0xFFE9
+        "win", "meta" -> 0xFFEB
+        "backspace" -> 0xFF08
+        "delete", "del" -> 0xFFFF
+        "up", "arrowup" -> 0xFF52
+        "down", "arrowdown" -> 0xFF54
+        "left", "arrowleft" -> 0xFF51
+        "right", "arrowright" -> 0xFF53
+        else -> {
+            val clean = name.trim()
+            if (clean.length == 1) clean[0].lowercaseChar().code else null
         }
     }
 

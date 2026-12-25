@@ -61,6 +61,12 @@ class ControlsViewModel(
         }
     }
 
+    fun updateCustomButtons(preset: ControlPresetEntity, encodedJson: String) {
+        viewModelScope.launch {
+            repository.savePreset(preset.copy(customButtonsJson = encodedJson))
+        }
+    }
+
     fun createPreset(name: String) {
         val cleanName = name.trim().ifBlank { "Мой пресет" }
         viewModelScope.launch {

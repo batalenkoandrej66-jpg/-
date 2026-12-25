@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -27,8 +26,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Refresh
@@ -48,6 +50,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -59,12 +65,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.ControlMode
+import com.example.data.local.CustomButtonItem
+import com.example.data.local.CustomControlTemplates
 import com.example.data.local.MouseMode
 import com.example.data.local.ScaleMode
 import com.example.data.local.StreamQuality
 import com.example.data.remote.RemoteInputEvent
 import com.example.data.remote.RemoteSessionState
 import com.example.data.remote.SystemShortcut
+import com.example.ui.components.CustomButtonEditorDialog
+import com.example.ui.components.CustomControlsOverlay
 import com.example.ui.components.GamepadOverlay
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TouchpadOverlay
@@ -76,6 +86,12 @@ fun RemoteStreamScreen(
     onInput: (RemoteInputEvent) -> Unit,
     onResetInputs: () -> Unit,
     onControlModeChange: (ControlMode) -> Unit,
+    onToggleEditLayout: () -> Unit,
+    onAddCustomButton: (CustomButtonItem) -> Unit,
+    onUpdateCustomButton: (CustomButtonItem) -> Unit,
+    onMoveCustomButton: (String, Float, Float) -> Unit,
+    onDeleteCustomButton: (CustomButtonItem) -> Unit,
+    onApplyCustomTemplate: (List<CustomButtonItem>) -> Unit,
     onToggleMouseMode: () -> Unit,
     onCycleScaleMode: () -> Unit,
     onToggleHud: () -> Unit,
@@ -87,12 +103,48 @@ fun RemoteStreamScreen(
     onRetry: () -> Unit,
     onExit: () -> Unit
 ) {
-    BackHandler { onExit() }
+    var showAddButtonDialog by remember { mutableStateOf(false) }
+    var editingButton by remember { mutableStateOf<CustomButtonItem?>(null) }
+
+    BackHandler {
+        if (state.editLayoutMode) {
+            onToggleEditLayout()
+        } else {
+            onExit()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
             onResetInputs()
         }
+    }
+
+    if (showAddButtonDialog) {
+        CustomButtonEditorDialog(
+            initial = null,
+            onDismiss = { showAddButtonDialog = false },
+            onSave = { item ->
+                onAddCustomButton(item)
+                showAddButtonDialog = false
+            }
+        )
+    }
+
+    val targetEdit = editingButton
+    if (targetEdit != null) {
+        CustomButtonEditorDialog(
+            initial = targetEdit,
+            onDismiss = { editingButton = null },
+            onSave = { updated ->
+                onUpdateCustomButton(updated)
+                editingButton = null
+            },
+            onDelete = { toDelete ->
+                onDeleteCustomButton(toDelete)
+                editingButton = null
+            }
+        )
     }
 
     val contentScale = when (state.scaleMode) {
@@ -135,7 +187,7 @@ fun RemoteStreamScreen(
                     }
                 }
 
-                // Active input overlays
+                // Active input overlays (background touchpad works everywhere except VIEW_ONLY / edit mode)
                 when (state.controlMode) {
                     ControlMode.TOUCHPAD -> {
                         TouchpadOverlay(
@@ -144,10 +196,26 @@ fun RemoteStreamScreen(
                             invertYAxis = state.preset.invertYAxis,
                             opacity = state.overlayOpacity,
                             showButtons = true,
+                            passThrough = false,
+                            remoteWidth = s.remoteWidth,
+                            remoteHeight = s.remoteHeight,
+                            scaleMode = state.scaleMode,
                             onInput = onInput
                         )
                     }
                     ControlMode.GAMEPAD -> {
+                        TouchpadOverlay(
+                            mouseMode = state.mouseMode,
+                            sensitivity = state.mouseSensitivity,
+                            invertYAxis = state.preset.invertYAxis,
+                            opacity = state.overlayOpacity,
+                            showButtons = false,
+                            passThrough = true,
+                            remoteWidth = s.remoteWidth,
+                            remoteHeight = s.remoteHeight,
+                            scaleMode = state.scaleMode,
+                            onInput = onInput
+                        )
                         GamepadOverlay(
                             preset = state.preset,
                             opacity = state.overlayOpacity,
@@ -163,6 +231,10 @@ fun RemoteStreamScreen(
                             invertYAxis = state.preset.invertYAxis,
                             opacity = state.overlayOpacity,
                             showButtons = false,
+                            passThrough = true,
+                            remoteWidth = s.remoteWidth,
+                            remoteHeight = s.remoteHeight,
+                            scaleMode = state.scaleMode,
                             onInput = onInput
                         )
                         GamepadOverlay(
@@ -173,10 +245,36 @@ fun RemoteStreamScreen(
                             onInput = onInput
                         )
                     }
+                    ControlMode.CUSTOM -> {
+                        if (!state.editLayoutMode && state.preset.customTouchpadEnabled) {
+                            TouchpadOverlay(
+                                mouseMode = state.mouseMode,
+                                sensitivity = state.mouseSensitivity,
+                                invertYAxis = state.preset.invertYAxis,
+                                opacity = state.overlayOpacity,
+                                showButtons = false,
+                                passThrough = true,
+                                remoteWidth = s.remoteWidth,
+                                remoteHeight = s.remoteHeight,
+                                scaleMode = state.scaleMode,
+                                onInput = onInput
+                            )
+                        }
+                        CustomControlsOverlay(
+                            buttons = state.customButtons,
+                            opacity = state.overlayOpacity,
+                            scale = state.controlScale,
+                            hapticsEnabled = state.preset.hapticsEnabled,
+                            editMode = state.editLayoutMode,
+                            onInput = onInput,
+                            onMoveButton = onMoveCustomButton,
+                            onTapEditButton = { editingButton = it }
+                        )
+                    }
                     ControlMode.VIEW_ONLY -> Unit
                 }
 
-                // Floating compact telemetry pill at top center
+                // Floating top telemetry / edit toolbar
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -185,54 +283,112 @@ fun RemoteStreamScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xCC0A0E14),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 14.dp, end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    if (state.editLayoutMode) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xEE0D131C),
+                            border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.secondary)
                         ) {
-                            val pingColor = when {
-                                s.latencyMs in 1..25 -> MaterialTheme.colorScheme.secondary
-                                s.latencyMs in 26..60 -> Color(0xFFFFCA28)
-                                s.latencyMs > 60 -> MaterialTheme.colorScheme.error
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                            Text(
-                                text = "${s.fps} FPS",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = if (s.latencyMs > 0) "${s.latencyMs} мс" else "— мс",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = pingColor
-                            )
-                            Text(
-                                text = state.controlMode.displayName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            IconButton(
-                                onClick = onToggleHud,
-                                modifier = Modifier.testTag("stream_toggle_hud_button")
+                            Row(
+                                modifier = Modifier
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    imageVector = if (state.hudExpanded) Icons.Rounded.Close else Icons.Rounded.Tune,
-                                    contentDescription = stringResource(R.string.cd_toggle_hud),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
+                                Text(
+                                    text = "Перетаскивайте кнопки • Тап — изменить",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
                                 )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { showAddButtonDialog = true },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    },
+                                    label = { Text("Кнопка") },
+                                    modifier = Modifier.testTag("stream_add_custom_btn")
+                                )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { onApplyCustomTemplate(CustomControlTemplates.wasdMouse()) },
+                                    label = { Text("WASD") }
+                                )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { onApplyCustomTemplate(CustomControlTemplates.shooter()) },
+                                    label = { Text("Шутер") }
+                                )
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { onApplyCustomTemplate(CustomControlTemplates.racing()) },
+                                    label = { Text("Гонки") }
+                                )
+                                Button(
+                                    onClick = onToggleEditLayout,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.secondary,
+                                        contentColor = MaterialTheme.colorScheme.onSecondary
+                                    ),
+                                    modifier = Modifier.testTag("stream_done_edit_layout")
+                                ) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Готово")
+                                }
+                            }
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xCC0A0E14),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                val pingColor = when {
+                                    s.latencyMs in 1..25 -> MaterialTheme.colorScheme.secondary
+                                    s.latencyMs in 26..60 -> Color(0xFFFFCA28)
+                                    s.latencyMs > 60 -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Text(
+                                    text = "${s.fps} FPS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = if (s.latencyMs > 0) "${s.latencyMs} мс" else "— мс",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = pingColor
+                                )
+                                Text(
+                                    text = state.controlMode.displayName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                IconButton(
+                                    onClick = onToggleHud,
+                                    modifier = Modifier.testTag("stream_toggle_hud_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (state.hudExpanded) Icons.Rounded.Close else Icons.Rounded.Tune,
+                                        contentDescription = stringResource(R.string.cd_toggle_hud),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
 
                     // Expanded HUD settings strip
                     AnimatedVisibility(
-                        visible = state.hudExpanded,
+                        visible = state.hudExpanded && !state.editLayoutMode,
                         enter = fadeIn() + slideInVertically { -it / 2 },
                         exit = fadeOut() + slideOutVertically { -it / 2 }
                     ) {
@@ -264,6 +420,20 @@ fun RemoteStreamScreen(
                                             modifier = Modifier.testTag("stream_mode_${mode.name.lowercase()}")
                                         )
                                     }
+
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = onToggleEditLayout,
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Rounded.Edit,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text("Макет") },
+                                        modifier = Modifier.testTag("stream_edit_layout_button")
+                                    )
 
                                     FilterChip(
                                         selected = state.mouseMode == MouseMode.RELATIVE,
@@ -335,7 +505,7 @@ fun RemoteStreamScreen(
                                             )
                                         )
                                     }
-                                    listOf(30, 60).forEach { fps ->
+                                    listOf(30, 45, 60).forEach { fps ->
                                         FilterChip(
                                             selected = state.targetFps == fps,
                                             onClick = { onFpsChange(fps) },
@@ -384,7 +554,7 @@ fun RemoteStreamScreen(
                     }
 
                     // Quick system shortcuts bar
-                    AnimatedVisibility(visible = state.showShortcutsBar) {
+                    AnimatedVisibility(visible = state.showShortcutsBar && !state.editLayoutMode) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = Color(0xE00D131C),
@@ -483,7 +653,7 @@ fun RemoteStreamScreen(
                                 textAlign = TextAlign.Center
                             )
                             StatusPill(
-                                label = state.profile?.let { "${it.ipAddress}:${it.port}" } ?: "",
+                                label = state.profile?.displayAddress ?: "",
                                 color = MaterialTheme.colorScheme.error
                             )
                             Text(

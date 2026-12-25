@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.ControlMode
 import com.example.data.local.ControlPresetEntity
+import com.example.data.local.CustomButtonItem
+import com.example.data.local.CustomControlTemplates
+import com.example.data.local.CustomControlsCodec
 import com.example.data.local.MouseMode
 import com.example.data.local.PcProfileEntity
 import com.example.data.local.PulseDeckRepository
@@ -38,7 +41,9 @@ data class ActiveSessionUiState(
     val overlayOpacity: Float = 0.72f,
     val controlScale: Float = 1.0f,
     val mouseSensitivity: Float = 1.35f,
-    val showShortcutsBar: Boolean = false
+    val showShortcutsBar: Boolean = false,
+    val customButtons: List<CustomButtonItem> = emptyList(),
+    val editLayoutMode: Boolean = false
 )
 
 class RemoteSessionViewModel(
@@ -62,6 +67,9 @@ class RemoteSessionViewModel(
         viewModelScope.launch {
             val preset = repository.getPresetById(profile.presetId)
                 ?: ControlPresetEntity(name = "Экшен / Геймпад")
+            val decodedButtons = CustomControlsCodec.decode(preset.customButtonsJson)
+                .ifEmpty { CustomControlTemplates.wasdMouse() }
+
             sessionStartedAt = System.currentTimeMillis()
             connectedMarked = false
             latencySamples.clear()
@@ -70,7 +78,7 @@ class RemoteSessionViewModel(
             _uiState.value = ActiveSessionUiState(
                 profile = profile,
                 preset = preset,
-                sessionState = RemoteSessionState.Connecting("${profile.ipAddress}:${profile.port}"),
+                sessionState = RemoteSessionState.Connecting(profile.displayAddress),
                 controlMode = profile.defaultModeEnum,
                 mouseMode = preset.mouseModeEnum,
                 scaleMode = ScaleMode.FIT,
@@ -80,7 +88,9 @@ class RemoteSessionViewModel(
                 overlayOpacity = preset.overlayOpacity,
                 controlScale = preset.controlScale,
                 mouseSensitivity = preset.mouseSensitivity,
-                showShortcutsBar = false
+                showShortcutsBar = false,
+                customButtons = decodedButtons,
+                editLayoutMode = false
             )
 
             val client: RemoteClient = when (profile.protocolEnum) {
@@ -122,7 +132,55 @@ class RemoteSessionViewModel(
 
     fun setControlMode(mode: ControlMode) {
         resetAllInputs()
-        _uiState.update { it.copy(controlMode = mode) }
+        _uiState.update { it.copy(controlMode = mode, editLayoutMode = if (mode != ControlMode.CUSTOM) false else it.editLayoutMode) }
+    }
+
+    fun toggleEditLayoutMode() {
+        resetAllInputs()
+        _uiState.update {
+            val next = !it.editLayoutMode
+            it.copy(
+                controlMode = if (next) ControlMode.CUSTOM else it.controlMode,
+                editLayoutMode = next,
+                hudExpanded = false
+            )
+        }
+    }
+
+    fun addCustomButton(item: CustomButtonItem) {
+        persistCustomButtons(_uiState.value.customButtons + item)
+    }
+
+    fun updateCustomButton(item: CustomButtonItem) {
+        val updated = _uiState.value.customButtons.map { if (it.id == item.id) item else it }
+        persistCustomButtons(updated)
+    }
+
+    fun moveCustomButton(id: String, normX: Float, normY: Float) {
+        val updated = _uiState.value.customButtons.map {
+            if (it.id == id) it.copy(normX = normX, normY = normY) else it
+        }
+        persistCustomButtons(updated)
+    }
+
+    fun deleteCustomButton(item: CustomButtonItem) {
+        val updated = _uiState.value.customButtons.filterNot { it.id == item.id }
+        persistCustomButtons(updated)
+    }
+
+    fun applyCustomTemplate(buttons: List<CustomButtonItem>) {
+        persistCustomButtons(buttons)
+    }
+
+    private fun persistCustomButtons(buttons: List<CustomButtonItem>) {
+        val encoded = CustomControlsCodec.encode(buttons)
+        val updatedPreset = _uiState.value.preset.copy(customButtonsJson = encoded)
+        _uiState.update { it.copy(customButtons = buttons, preset = updatedPreset) }
+        if (updatedPreset.id != 0L) {
+            viewModelScope.launch {
+                repository.savePreset(updatedPreset)
+            }
+        }
     }
 
     fun toggleMouseMode() {
@@ -145,10 +203,6 @@ class RemoteSessionViewModel(
 
     fun toggleHudExpanded() {
         _uiState.update { it.copy(hudExpanded = !it.hudExpanded) }
-    }
-
-    fun setHudExpanded(expanded: Boolean) {
-        _uiState.update { it.copy(hudExpanded = expanded) }
     }
 
     fun toggleShortcutsBar() {
@@ -178,7 +232,7 @@ class RemoteSessionViewModel(
 
     fun endSession(reason: String = "Завершено пользователем") {
         stopActiveClient(recordLog = true, reason = reason)
-        _uiState.update { it.copy(sessionState = RemoteSessionState.Disconnected, profile = null) }
+        _uiState.update { it.copy(sessionState = RemoteSessionState.Disconnected, profile = null, editLayoutMode = false) }
     }
 
     private fun stopActiveClient(recordLog: Boolean, reason: String = "Отключено") {

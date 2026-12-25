@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -24,13 +25,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.local.MouseMode
+import com.example.data.local.ScaleMode
 import com.example.data.remote.MouseButton
 import com.example.data.remote.RemoteInputEvent
+import kotlin.math.abs
 import kotlin.math.hypot
 
 @Composable
@@ -40,26 +45,62 @@ fun TouchpadOverlay(
     invertYAxis: Boolean,
     opacity: Float,
     showButtons: Boolean = true,
+    passThrough: Boolean = false,
+    remoteWidth: Int = 16,
+    remoteHeight: Int = 9,
+    scaleMode: ScaleMode = ScaleMode.FIT,
     onInput: (RemoteInputEvent) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var cursorIndicator by remember { mutableStateOf<Offset?>(null) }
+    var cursorActive by remember { mutableStateOf(false) }
+
+    fun mapToRemoteNormalized(pos: Offset, viewW: Int, viewH: Int): Pair<Float, Float> {
+        val vw = viewW.coerceAtLeast(1).toFloat()
+        val vh = viewH.coerceAtLeast(1).toFloat()
+        if (scaleMode != ScaleMode.FIT || remoteWidth <= 0 || remoteHeight <= 0) {
+            return (pos.x / vw).coerceIn(0f, 1f) to (pos.y / vh).coerceIn(0f, 1f)
+        }
+        val frameAspect = remoteWidth.toFloat() / remoteHeight.toFloat()
+        val viewAspect = vw / vh
+        val drawW: Float
+        val drawH: Float
+        val offX: Float
+        val offY: Float
+        if (viewAspect > frameAspect) {
+            drawH = vh
+            drawW = vh * frameAspect
+            offX = (vw - drawW) / 2f
+            offY = 0f
+        } else {
+            drawW = vw
+            drawH = vw / frameAspect
+            offX = 0f
+            offY = (vh - drawH) / 2f
+        }
+        val nx = ((pos.x - offX) / drawW.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val ny = ((pos.y - offY) / drawH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        return nx to ny
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
-        // Fullscreen interactive touch surface
+        // Fullscreen interactive touch surface (uses unconsumed events when behind buttons)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("touchpad_surface")
-                .pointerInput(mouseMode, sensitivity, invertYAxis) {
+                .pointerInput(mouseMode, sensitivity, invertYAxis, passThrough, remoteWidth, remoteHeight, scaleMode) {
                     awaitEachGesture {
-                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val firstDown = awaitFirstDown(requireUnconsumed = passThrough)
                         val primaryId = firstDown.id
                         var lastPos = firstDown.position
                         var totalMoved = 0f
                         var secondFingerSeen = false
+                        cursorActive = true
+                        cursorIndicator = firstDown.position
 
                         if (mouseMode == MouseMode.ABSOLUTE) {
-                            val nx = (firstDown.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            val ny = (firstDown.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            val (nx, ny) = mapToRemoteNormalized(firstDown.position, size.width, size.height)
                             onInput(RemoteInputEvent.MouseMoveAbsolute(nx, ny))
                         }
 
@@ -74,40 +115,57 @@ fun TouchpadOverlay(
                             val dy = change.position.y - lastPos.y
                             lastPos = change.position
                             totalMoved += hypot(dx, dy)
+                            cursorIndicator = change.position
 
-                            if (mouseMode == MouseMode.ABSOLUTE) {
-                                val nx = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val ny = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            if (secondFingerSeen) {
+                                if (abs(dy) > 2.5f) {
+                                    onInput(RemoteInputEvent.MouseScroll(-dy * 1.4f))
+                                }
+                            } else if (mouseMode == MouseMode.ABSOLUTE) {
+                                val (nx, ny) = mapToRemoteNormalized(change.position, size.width, size.height)
                                 onInput(RemoteInputEvent.MouseMoveAbsolute(nx, ny))
                             } else {
-                                if (secondFingerSeen) {
-                                    if (kotlin.math.abs(dy) > 2f) {
-                                        onInput(RemoteInputEvent.MouseScroll(-dy * 0.45f))
-                                    }
-                                } else {
-                                    val adjDy = if (invertYAxis) -dy else dy
-                                    if (dx != 0f || adjDy != 0f) {
-                                        onInput(
-                                            RemoteInputEvent.MouseMoveRelative(
-                                                dx = dx * sensitivity,
-                                                dy = adjDy * sensitivity
-                                            )
+                                val adjDy = if (invertYAxis) -dy else dy
+                                if (dx != 0f || adjDy != 0f) {
+                                    onInput(
+                                        RemoteInputEvent.MouseMoveRelative(
+                                            dx = dx * sensitivity,
+                                            dy = adjDy * sensitivity
                                         )
-                                    }
+                                    )
                                 }
                             }
                             change.consume()
                             if (!change.pressed) break
                         }
 
-                        if (totalMoved < 16f) {
+                        cursorActive = false
+                        if (totalMoved < 20f) {
                             val btn = if (secondFingerSeen) MouseButton.RIGHT else MouseButton.LEFT
-                            onInput(RemoteInputEvent.MouseButtonState(btn, true))
-                            onInput(RemoteInputEvent.MouseButtonState(btn, false))
+                            onInput(RemoteInputEvent.MouseClick(btn))
                         }
                     }
                 }
         )
+
+        // Subtle touch cursor feedback dot
+        val indicator = cursorIndicator
+        val accentColor = MaterialTheme.colorScheme.primary
+        if (indicator != null && cursorActive) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawCircle(
+                    color = accentColor.copy(alpha = 0.25f),
+                    radius = 22f,
+                    center = indicator
+                )
+                drawCircle(
+                    color = accentColor.copy(alpha = 0.9f),
+                    radius = 10f,
+                    center = indicator,
+                    style = Stroke(width = 3f)
+                )
+            }
+        }
 
         if (showButtons) {
             // Bottom-right quick mouse action bar (LMB, RMB, Scroll)

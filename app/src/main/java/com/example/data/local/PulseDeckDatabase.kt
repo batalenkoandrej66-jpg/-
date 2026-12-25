@@ -15,7 +15,7 @@ import kotlinx.coroutines.launch
         ControlPresetEntity::class,
         SessionLogEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PulseDeckDatabase : RoomDatabase() {
@@ -33,6 +33,13 @@ abstract class PulseDeckDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE control_presets ADD COLUMN customButtonsJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE control_presets ADD COLUMN customTouchpadEnabled INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getInstance(context: Context): PulseDeckDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -40,7 +47,7 @@ abstract class PulseDeckDatabase : RoomDatabase() {
                     PulseDeckDatabase::class.java,
                     "pulsedeck.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .addCallback(SeedPresetsCallback())
                     .build()
                 INSTANCE = instance

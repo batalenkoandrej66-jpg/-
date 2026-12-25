@@ -23,10 +23,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,7 +66,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.ControlPresetEntity
+import com.example.data.local.CustomButtonItem
+import com.example.data.local.CustomControlTemplates
+import com.example.data.local.CustomControlsCodec
 import com.example.data.local.MouseMode
+import com.example.ui.components.CustomButtonEditorDialog
+import com.example.ui.components.CustomControlsOverlay
 import com.example.ui.theme.PadFaceA
 import com.example.ui.theme.PadFaceB
 import com.example.ui.theme.PadFaceX
@@ -204,6 +213,13 @@ fun ControlsScreen(
             if (preset != null) {
                 item {
                     GamepadLivePreview(preset = preset)
+                }
+
+                item {
+                    CustomLayoutSummaryCard(
+                        preset = preset,
+                        onUpdatePreset = onUpdatePreset
+                    )
                 }
 
                 item {
@@ -574,3 +590,260 @@ private fun PresetSwitchRow(
         )
     }
 }
+
+@Composable
+private fun CustomLayoutSummaryCard(
+    preset: ControlPresetEntity,
+    onUpdatePreset: (ControlPresetEntity) -> Unit
+) {
+    val buttons = remember(preset.customButtonsJson) {
+        CustomControlsCodec.decode(preset.customButtonsJson)
+    }
+    var showEditor by remember { mutableStateOf(false) }
+
+    if (showEditor) {
+        val startList = buttons.ifEmpty { CustomControlTemplates.wasdMouse() }
+        CustomLayoutEditorDialog(
+            presetName = preset.name,
+            initialButtons = startList,
+            opacity = preset.overlayOpacity,
+            scale = preset.controlScale,
+            onSave = { updated ->
+                onUpdatePreset(preset.copy(customButtonsJson = CustomControlsCodec.encode(updated)))
+                showEditor = false
+            },
+            onDismiss = { showEditor = false }
+        )
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Своё управление (кнопки)",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (buttons.isEmpty()) {
+                            "Выберите шаблон или создайте свои клавиши"
+                        } else {
+                            "Сохранено кнопок: ${buttons.size} • режим «Своё»"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Button(
+                    onClick = { showEditor = true },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.secondary
+                    ),
+                    modifier = Modifier.testTag("open_custom_editor_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Редактор")
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        onUpdatePreset(
+                            preset.copy(customButtonsJson = CustomControlsCodec.encode(CustomControlTemplates.wasdMouse()))
+                        )
+                    },
+                    label = { Text("WASD + Мышь") }
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        onUpdatePreset(
+                            preset.copy(customButtonsJson = CustomControlsCodec.encode(CustomControlTemplates.shooter()))
+                        )
+                    },
+                    label = { Text("Шутер") }
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        onUpdatePreset(
+                            preset.copy(customButtonsJson = CustomControlsCodec.encode(CustomControlTemplates.racing()))
+                        )
+                    },
+                    label = { Text("Гонки") }
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+
+            PresetSwitchRow(
+                title = "Мышь / тачпад на пустом месте экрана",
+                checked = preset.customTouchpadEnabled,
+                onCheckedChange = { onUpdatePreset(preset.copy(customTouchpadEnabled = it)) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomLayoutEditorDialog(
+    presetName: String,
+    initialButtons: List<CustomButtonItem>,
+    opacity: Float,
+    scale: Float,
+    onSave: (List<CustomButtonItem>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var working by remember { mutableStateOf(initialButtons) }
+    var showAddDialog by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<CustomButtonItem?>(null) }
+
+    if (showAddDialog) {
+        CustomButtonEditorDialog(
+            initial = null,
+            onDismiss = { showAddDialog = false },
+            onSave = { item ->
+                working = working + item
+                showAddDialog = false
+            }
+        )
+    }
+
+    val target = editing
+    if (target != null) {
+        CustomButtonEditorDialog(
+            initial = target,
+            onDismiss = { editing = null },
+            onSave = { updated ->
+                working = working.map { if (it.id == updated.id) updated else it }
+                editing = null
+            },
+            onDelete = { toDelete ->
+                working = working.filterNot { it.id == toDelete.id }
+                editing = null
+            }
+        )
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF070A0F))
+        ) {
+            CustomControlsOverlay(
+                buttons = working,
+                opacity = opacity,
+                scale = scale,
+                hapticsEnabled = false,
+                editMode = true,
+                onInput = {},
+                onMoveButton = { id, nx, ny ->
+                    working = working.map { if (it.id == id) it.copy(normX = nx, normY = ny) else it }
+                },
+                onTapEditButton = { editing = it }
+            )
+
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = Color(0xEE0D131C),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 12.dp, vertical = 18.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = presetName,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = { showAddDialog = true },
+                        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("Кнопка") },
+                        modifier = Modifier.testTag("editor_add_custom_btn")
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = { working = CustomControlTemplates.wasdMouse() },
+                        label = { Text("WASD") }
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = { working = CustomControlTemplates.shooter() },
+                        label = { Text("Шутер") }
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = { working = CustomControlTemplates.racing() },
+                        label = { Text("Гонки") }
+                    )
+                    TextButton(onClick = onDismiss) {
+                        Text("Отмена")
+                    }
+                    Button(
+                        onClick = { onSave(working) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary
+                        ),
+                        modifier = Modifier.testTag("editor_save_layout_btn")
+                    ) {
+                        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Сохранить")
+                    }
+                }
+            }
+
+            Text(
+                text = "Перетаскивайте кнопки по экрану • Нажмите на кнопку, чтобы изменить или удалить",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 18.dp, start = 16.dp, end = 16.dp)
+            )
+        }
+    }
+}
+

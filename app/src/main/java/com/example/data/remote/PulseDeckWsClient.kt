@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +26,7 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class PulseDeckWsClient(
     private val baseClient: OkHttpClient
@@ -53,6 +55,19 @@ class PulseDeckWsClient(
     private val measuredLatencyMs = AtomicInteger(-1)
     private val pendingPingSentAt = AtomicLong(0L)
     private var heartbeatJob: Job? = null
+    private var decoderJob: Job? = null
+    private val latestFrameBytes = AtomicReference<ByteArray?>(null)
+    private val frameSignal = Channel<Unit>(capacity = Channel.CONFLATED)
+    private val bitmapRing = arrayOfNulls<Bitmap>(3)
+    private var bitmapRingIdx = 0
+
+    @Volatile
+    private var lastMouseAbsSentMs = 0L
+    @Volatile
+    private var lastMouseRelSentMs = 0L
+    private var pendingRelLock = Any()
+    private var pendingRelDx = 0f
+    private var pendingRelDy = 0f
 
     private val wsClient: OkHttpClient by lazy {
         baseClient.newBuilder()
@@ -109,6 +124,7 @@ class PulseDeckWsClient(
                 }
                 ws.send(hello.toString())
                 startHeartbeat(ws)
+                startFrameDecoder()
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
@@ -116,7 +132,8 @@ class PulseDeckWsClient(
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                handleVideoFrame(bytes.toByteArray())
+                latestFrameBytes.set(bytes.toByteArray())
+                frameSignal.trySend(Unit)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
@@ -179,6 +196,23 @@ class PulseDeckWsClient(
         heartbeatJob = null
     }
 
+    private fun startFrameDecoder() {
+        decoderJob?.cancel()
+        decoderJob = scope.launch(Dispatchers.Default) {
+            for (@Suppress("UNUSED_VARIABLE") ignored in frameSignal) {
+                if (closedByClient) break
+                val data = latestFrameBytes.getAndSet(null) ?: continue
+                handleVideoFrame(data)
+            }
+        }
+    }
+
+    private fun stopFrameDecoder() {
+        decoderJob?.cancel()
+        decoderJob = null
+        latestFrameBytes.set(null)
+    }
+
     private fun handleJsonMessage(text: String) {
         runCatching {
             val json = JSONObject(text)
@@ -221,10 +255,27 @@ class PulseDeckWsClient(
     private fun handleVideoFrame(data: ByteArray) {
         if (data.isEmpty()) return
         try {
+            val reusable = bitmapRing[bitmapRingIdx]
             val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredConfig = Bitmap.Config.RGB_565
+                inMutable = true
+                if (reusable != null && !reusable.isRecycled) {
+                    inBitmap = reusable
+                    inSampleSize = 1
+                }
             }
-            val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, opts) ?: return
+            val bitmap = try {
+                BitmapFactory.decodeByteArray(data, 0, data.size, opts)
+            } catch (_: IllegalArgumentException) {
+                val fallbackOpts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                    inMutable = true
+                }
+                BitmapFactory.decodeByteArray(data, 0, data.size, fallbackOpts)
+            } ?: return
+
+            bitmapRing[bitmapRingIdx] = bitmap
+            bitmapRingIdx = (bitmapRingIdx + 1) % bitmapRing.size
             remoteWidth = bitmap.width
             remoteHeight = bitmap.height
             currentFrame = bitmap
@@ -259,23 +310,51 @@ class PulseDeckWsClient(
         val payload = JSONObject()
         when (event) {
             is RemoteInputEvent.MouseMoveAbsolute -> {
+                val now = System.currentTimeMillis()
+                if (now - lastMouseAbsSentMs < 18L) return
+                lastMouseAbsSentMs = now
                 payload.put("type", "mouse_abs")
                 payload.put("x", event.normX.coerceIn(0f, 1f).toDouble())
                 payload.put("y", event.normY.coerceIn(0f, 1f).toDouble())
             }
             is RemoteInputEvent.MouseMoveRelative -> {
+                val now = System.currentTimeMillis()
+                val sendDx: Float
+                val sendDy: Float
+                synchronized(pendingRelLock) {
+                    pendingRelDx += event.dx
+                    pendingRelDy += event.dy
+                    if (now - lastMouseRelSentMs < 14L) return
+                    lastMouseRelSentMs = now
+                    sendDx = pendingRelDx
+                    sendDy = pendingRelDy
+                    pendingRelDx = 0f
+                    pendingRelDy = 0f
+                }
+                if (sendDx == 0f && sendDy == 0f) return
                 payload.put("type", "mouse_rel")
-                payload.put("dx", event.dx.toDouble())
-                payload.put("dy", event.dy.toDouble())
+                payload.put("dx", sendDx.toDouble())
+                payload.put("dy", sendDy.toDouble())
             }
             is RemoteInputEvent.MouseButtonState -> {
+                flushPendingRelativeMouse(ws)
                 payload.put("type", "mouse_btn")
                 payload.put("button", event.button.name.lowercase())
                 payload.put("pressed", event.pressed)
             }
+            is RemoteInputEvent.MouseClick -> {
+                flushPendingRelativeMouse(ws)
+                payload.put("type", "mouse_click")
+                payload.put("button", event.button.name.lowercase())
+            }
             is RemoteInputEvent.MouseScroll -> {
                 payload.put("type", "mouse_scroll")
                 payload.put("dy", event.deltaY.toDouble())
+            }
+            is RemoteInputEvent.KeyState -> {
+                payload.put("type", "key")
+                payload.put("key", event.key.lowercase())
+                payload.put("pressed", event.pressed)
             }
             is RemoteInputEvent.GamepadButtonState -> {
                 payload.put("type", "gp_btn")
@@ -314,6 +393,26 @@ class PulseDeckWsClient(
         ws.send(payload.toString())
     }
 
+    private fun flushPendingRelativeMouse(ws: WebSocket) {
+        val sendDx: Float
+        val sendDy: Float
+        synchronized(pendingRelLock) {
+            sendDx = pendingRelDx
+            sendDy = pendingRelDy
+            pendingRelDx = 0f
+            pendingRelDy = 0f
+        }
+        if (sendDx != 0f || sendDy != 0f) {
+            ws.send(
+                JSONObject().apply {
+                    put("type", "mouse_rel")
+                    put("dx", sendDx.toDouble())
+                    put("dy", sendDy.toDouble())
+                }.toString()
+            )
+        }
+    }
+
     override fun disconnect(reason: String) {
         closedByClient = true
         disconnectInternal()
@@ -322,12 +421,16 @@ class PulseDeckWsClient(
 
     private fun disconnectInternal() {
         stopHeartbeat()
+        stopFrameDecoder()
         runCatching {
             webSocket?.send(JSONObject().put("type", "reset_all").toString())
             webSocket?.close(1000, "client disconnect")
         }
         webSocket = null
         currentFrame = null
+        for (i in bitmapRing.indices) {
+            bitmapRing[i] = null
+        }
     }
 
     fun release() {

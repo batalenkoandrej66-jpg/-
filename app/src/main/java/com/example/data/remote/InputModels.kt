@@ -39,7 +39,9 @@ sealed interface RemoteInputEvent {
     data class MouseMoveAbsolute(val normX: Float, val normY: Float) : RemoteInputEvent
     data class MouseMoveRelative(val dx: Float, val dy: Float) : RemoteInputEvent
     data class MouseButtonState(val button: MouseButton, val pressed: Boolean) : RemoteInputEvent
+    data class MouseClick(val button: MouseButton) : RemoteInputEvent
     data class MouseScroll(val deltaY: Float) : RemoteInputEvent
+    data class KeyState(val key: String, val pressed: Boolean) : RemoteInputEvent
     data class GamepadButtonState(val button: GamepadButton, val pressed: Boolean) : RemoteInputEvent
     data class GamepadStick(val stick: String, val x: Float, val y: Float) : RemoteInputEvent
     data class GamepadTrigger(val side: String, val value: Float) : RemoteInputEvent

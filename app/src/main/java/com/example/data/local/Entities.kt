@@ -12,6 +12,7 @@ enum class ControlMode(val displayName: String) {
     GAMEPAD("Геймпад"),
     TOUCHPAD("Тачпад"),
     HYBRID("Гибрид"),
+    CUSTOM("Своё"),
     VIEW_ONLY("Экран")
 }
 
@@ -20,9 +21,10 @@ enum class StreamQuality(
     val jpegQuality: Int,
     val maxWidth: Int
 ) {
+    TURBO("Турбо", 38, 800),
     ECO("Экономия", 45, 960),
-    BALANCED("Баланс", 68, 1280),
-    ULTRA("Ультра", 86, 1920)
+    BALANCED("Баланс", 62, 1280),
+    ULTRA("Ультра", 82, 1920)
 }
 
 enum class MouseMode(val displayName: String) {
@@ -78,7 +80,9 @@ data class ControlPresetEntity(
     val hapticsEnabled: Boolean = true,
     val showShoulderTriggers: Boolean = true,
     val showDpad: Boolean = true,
-    val defaultMouseMode: String = MouseMode.ABSOLUTE.name
+    val defaultMouseMode: String = MouseMode.ABSOLUTE.name,
+    val customButtonsJson: String = "[]",
+    val customTouchpadEnabled: Boolean = true
 ) {
     val mouseModeEnum: MouseMode
         get() = runCatching { MouseMode.valueOf(defaultMouseMode) }.getOrDefault(MouseMode.ABSOLUTE)

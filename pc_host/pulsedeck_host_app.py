@@ -92,6 +92,51 @@ import shutil
 import subprocess
 import urllib.request
 
+# Нативная DPI-осознанность на Windows, чтобы координаты мыши совпадали при 125%/150%/200% масштабе
+_IS_WIN = sys.platform.startswith("win")
+_USER32 = None
+if _IS_WIN:
+    try:
+        import ctypes as _ctypes
+
+        try:
+            _ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                _ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+        _USER32 = _ctypes.windll.user32
+    except Exception:
+        _USER32 = None
+
+_HELD_KEYS: set[str] = set()
+_HELD_MOUSE: set[str] = set()
+_MOUSE_EVENTF_MOVE = 0x0001
+_MOUSE_EVENTF_LEFTDOWN = 0x0002
+_MOUSE_EVENTF_LEFTUP = 0x0004
+_MOUSE_EVENTF_RIGHTDOWN = 0x0008
+_MOUSE_EVENTF_RIGHTUP = 0x0010
+_MOUSE_EVENTF_MIDDLEDOWN = 0x0020
+_MOUSE_EVENTF_MIDDLEUP = 0x0040
+_MOUSE_EVENTF_WHEEL = 0x0800
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+
+_VK_MAP = {
+    "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "shift": 0x10, "ctrl": 0x11,
+    "alt": 0x12, "pause": 0x13, "capslock": 0x14, "esc": 0x1B, "space": 0x20,
+    "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "insert": 0x2D, "delete": 0x2E, "win": 0x5B,
+    "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
+    "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+    "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD, ";": 0xBA, "'": 0xDE,
+    ",": 0xBC, ".": 0xBE, "/": 0xBF, "\\": 0xDC, "`": 0xC0,
+}
+_EXTENDED_KEYS = {"left", "up", "right", "down", "insert", "delete", "home", "end", "pageup", "pagedown", "win"}
+_RESAMPLE_BILINEAR = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+
 
 def _ip_priority(ip: str, adapter: str) -> int:
     """Меньшее значение = выше приоритет реального Wi-Fi / Ethernet адаптера."""
@@ -240,6 +285,83 @@ def list_monitors():
     return items or [(1, "Основной монитор (1)")]
 
 
+def _resolve_vk(key: str):
+    k = normalize_key(key)
+    if k in _VK_MAP:
+        return _VK_MAP[k], (k in _EXTENDED_KEYS)
+    if len(k) == 1:
+        ch = k.upper()
+        if ("A" <= ch <= "Z") or ("0" <= ch <= "9"):
+            return ord(ch), False
+    return None, False
+
+
+def _native_mouse_move_abs(x: int, y: int):
+    if _USER32 is not None:
+        _USER32.SetCursorPos(int(x), int(y))
+    else:
+        pyautogui.moveTo(int(x), int(y))
+
+
+def _native_mouse_move_rel(dx: int, dy: int):
+    if _USER32 is not None:
+        _USER32.mouse_event(_MOUSE_EVENTF_MOVE, int(dx), int(dy), 0, 0)
+    else:
+        pyautogui.moveRel(int(dx), int(dy))
+
+
+def _native_mouse_btn(btn: str, pressed: bool):
+    if btn not in ("left", "middle", "right"):
+        btn = "left"
+    if pressed:
+        _HELD_MOUSE.add(btn)
+    else:
+        _HELD_MOUSE.discard(btn)
+    if _USER32 is not None:
+        if btn == "left":
+            flag = _MOUSE_EVENTF_LEFTDOWN if pressed else _MOUSE_EVENTF_LEFTUP
+        elif btn == "right":
+            flag = _MOUSE_EVENTF_RIGHTDOWN if pressed else _MOUSE_EVENTF_RIGHTUP
+        else:
+            flag = _MOUSE_EVENTF_MIDDLEDOWN if pressed else _MOUSE_EVENTF_MIDDLEUP
+        _USER32.mouse_event(flag, 0, 0, 0, 0)
+    else:
+        if pressed:
+            pyautogui.mouseDown(button=btn)
+        else:
+            pyautogui.mouseUp(button=btn)
+
+
+def _native_mouse_scroll(dy: int):
+    if _USER32 is not None:
+        _USER32.mouse_event(_MOUSE_EVENTF_WHEEL, 0, 0, int(dy), 0)
+    else:
+        pyautogui.scroll(int(dy))
+
+
+def _native_key_state(key: str, pressed: bool):
+    k = normalize_key(key)
+    if not k:
+        return
+    if pressed:
+        _HELD_KEYS.add(k)
+    else:
+        _HELD_KEYS.discard(k)
+    if _USER32 is not None:
+        vk, is_ext = _resolve_vk(k)
+        if vk is not None:
+            scan = _USER32.MapVirtualKeyW(vk, 0)
+            flags = _KEYEVENTF_EXTENDEDKEY if is_ext else 0
+            if not pressed:
+                flags |= _KEYEVENTF_KEYUP
+            _USER32.keybd_event(vk, scan, flags, 0)
+            return
+    if pressed:
+        pyautogui.keyDown(k)
+    else:
+        pyautogui.keyUp(k)
+
+
 def reset_all_inputs():
     if PAD:
         try:
@@ -247,6 +369,18 @@ def reset_all_inputs():
             PAD.update()
         except Exception:
             pass
+    for k in list(_HELD_KEYS):
+        try:
+            _native_key_state(k, False)
+        except Exception:
+            pass
+    _HELD_KEYS.clear()
+    for btn in list(_HELD_MOUSE):
+        try:
+            _native_mouse_btn(btn, False)
+        except Exception:
+            pass
+    _HELD_MOUSE.clear()
 
 
 def normalize_key(key: str) -> str:
@@ -254,10 +388,14 @@ def normalize_key(key: str) -> str:
     aliases = {
         "ctrl": "ctrl",
         "control": "ctrl",
+        "lctrl": "ctrl",
         "alt": "alt",
+        "lalt": "alt",
         "shift": "shift",
+        "lshift": "shift",
         "win": "win",
         "meta": "win",
+        "super": "win",
         "esc": "esc",
         "escape": "esc",
         "del": "delete",
@@ -266,6 +404,14 @@ def normalize_key(key: str) -> str:
         "return": "enter",
         "tab": "tab",
         "space": "space",
+        "bksp": "backspace",
+        "bs": "backspace",
+        "pgup": "pageup",
+        "pgdn": "pagedown",
+        "arrowup": "up",
+        "arrowdown": "down",
+        "arrowleft": "left",
+        "arrowright": "right",
     }
     return aliases.get(k, k)
 
@@ -273,28 +419,43 @@ def normalize_key(key: str) -> str:
 def handle_input_event(msg: dict, mon_left: int, mon_top: int, mon_w: int, mon_h: int):
     t = msg.get("type")
     if t == "mouse_abs":
-        x = mon_left + int(max(0.0, min(1.0, float(msg.get("x", 0)))) * mon_w)
-        y = mon_top + int(max(0.0, min(1.0, float(msg.get("y", 0)))) * mon_h)
-        pyautogui.moveTo(x, y)
+        nx = max(0.0, min(1.0, float(msg.get("x", 0))))
+        ny = max(0.0, min(1.0, float(msg.get("y", 0))))
+        x = mon_left + int(round(nx * max(1, mon_w - 1)))
+        y = mon_top + int(round(ny * max(1, mon_h - 1)))
+        _native_mouse_move_abs(x, y)
     elif t == "mouse_rel":
-        dx = int(float(msg.get("dx", 0)))
-        dy = int(float(msg.get("dy", 0)))
+        dx = int(round(float(msg.get("dx", 0))))
+        dy = int(round(float(msg.get("dy", 0))))
         if dx or dy:
-            pyautogui.moveRel(dx, dy)
+            _native_mouse_move_rel(dx, dy)
     elif t == "mouse_btn":
         btn = str(msg.get("button", "left")).lower()
-        if btn not in ("left", "middle", "right"):
-            btn = "left"
-        if msg.get("pressed"):
-            pyautogui.mouseDown(button=btn)
-        else:
-            pyautogui.mouseUp(button=btn)
+        _native_mouse_btn(btn, bool(msg.get("pressed", False)))
+    elif t == "mouse_click":
+        btn = str(msg.get("button", "left")).lower()
+        def _tap():
+            _native_mouse_btn(btn, True)
+            time.sleep(0.025)
+            _native_mouse_btn(btn, False)
+        threading.Thread(target=_tap, daemon=True).start()
     elif t == "mouse_scroll":
-        pyautogui.scroll(int(float(msg.get("dy", 0))))
+        _native_mouse_scroll(int(round(float(msg.get("dy", 0)))))
+    elif t == "key":
+        key_name = normalize_key(str(msg.get("key", "")))
+        if key_name:
+            _native_key_state(key_name, bool(msg.get("pressed", False)))
     elif t == "shortcut":
         keys = [normalize_key(k) for k in msg.get("keys", []) if k]
         if keys:
-            pyautogui.hotkey(*keys)
+            if _USER32 is not None:
+                for k in keys:
+                    _native_key_state(k, True)
+                time.sleep(0.015)
+                for k in reversed(keys):
+                    _native_key_state(k, False)
+            else:
+                pyautogui.hotkey(*keys)
     elif t == "text":
         val = str(msg.get("value", ""))
         if val:
@@ -309,11 +470,7 @@ def handle_input_event(msg: dict, mon_left: int, mon_top: int, mon_w: int, mon_h
                 PAD.release_button(BTN_MAP[name])
             PAD.update()
         elif not PAD and name in FALLBACK_KEYS:
-            key = FALLBACK_KEYS[name]
-            if pressed:
-                pyautogui.keyDown(key)
-            else:
-                pyautogui.keyUp(key)
+            _native_key_state(FALLBACK_KEYS[name], pressed)
     elif t == "gp_stick":
         x = max(-1.0, min(1.0, float(msg.get("x", 0))))
         y = max(-1.0, min(1.0, float(msg.get("y", 0))))
@@ -324,10 +481,10 @@ def handle_input_event(msg: dict, mon_left: int, mon_top: int, mon_w: int, mon_h
                 PAD.right_joystick_float(x_value_float=x, y_value_float=-y)
             PAD.update()
         elif msg.get("stick") == "right":
-            dx = int(x * 20)
-            dy = int(y * 20)
+            dx = int(round(x * 20))
+            dy = int(round(y * 20))
             if dx or dy:
-                pyautogui.moveRel(dx, dy)
+                _native_mouse_move_rel(dx, dy)
     elif t == "gp_trigger":
         val = max(0.0, min(1.0, float(msg.get("value", 0))))
         if PAD:
@@ -396,121 +553,207 @@ class HostServerController:
             nonlocal active_clients
             remote = getattr(ws, "remote_address", ("?", 0))
             client_ip = remote[0] if isinstance(remote, (list, tuple)) and remote else str(remote)
+
+            # Отключаем алгоритм Нейгла (TCP_NODELAY) для минимальной задержки мыши и кадров
+            try:
+                transport = getattr(ws, "transport", None)
+                raw_sock = transport.get_extra_info("socket") if transport else None
+                if raw_sock is not None:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+
             active_clients += 1
             self._emit("clients", active_clients)
             self._emit("log", f"Подключение от {client_ip}")
 
             cfg = {"quality": def_q, "max_width": def_w, "fps": def_fps}
             authed = not bool(password)
-
+            mon_info = {"left": 0, "top": 0, "width": 1920, "height": 1080}
             try:
-                with mss.mss() as sct:
-                    idx = monitor_idx if 1 <= monitor_idx < len(sct.monitors) else 1
-                    mon = sct.monitors[idx]
-                    ml, mt, mw, mh = mon["left"], mon["top"], mon["width"], mon["height"]
+                with mss.mss() as sct_init:
+                    idx_init = monitor_idx if 1 <= monitor_idx < len(sct_init.monitors) else 1
+                    m_init = sct_init.monitors[idx_init]
+                    mon_info = {
+                        "left": m_init["left"],
+                        "top": m_init["top"],
+                        "width": m_init["width"],
+                        "height": m_init["height"],
+                    }
+            except Exception:
+                pass
 
-                    if authed:
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "ready",
-                                    "host": socket.gethostname(),
-                                    "width": mw,
-                                    "height": mh,
-                                }
-                            )
-                        )
+            session_stop = threading.Event()
+            frame_lock = threading.Lock()
+            latest_frame = {"bytes": None, "seq": 0}
+            mouse_logged = False
+            loop = asyncio.get_running_loop()
+            frame_ready = asyncio.Event()
 
-                    async def recv_loop():
-                        nonlocal authed
-                        async for raw in ws:
-                            if not isinstance(raw, str):
-                                continue
-                            msg = json.loads(raw)
-                            t = msg.get("type")
-                            if t == "hello":
-                                if password and msg.get("password", "") != password:
-                                    await ws.send(
-                                        json.dumps(
-                                            {"type": "error", "message": "Неверный пароль хоста"}
-                                        )
-                                    )
-                                    self._emit("log", f"Отказ {client_ip}: неверный пароль")
-                                    await ws.close()
-                                    return
-                                if not authed:
-                                    authed = True
-                                    await ws.send(
-                                        json.dumps(
-                                            {
-                                                "type": "ready",
-                                                "host": socket.gethostname(),
-                                                "width": mw,
-                                                "height": mh,
-                                            }
-                                        )
-                                    )
-                                cfg["quality"] = max(25, min(95, int(msg.get("quality", cfg["quality"]))))
-                                cfg["max_width"] = max(480, min(3840, int(msg.get("max_width", cfg["max_width"]))))
-                                cfg["fps"] = max(10, min(60, int(msg.get("fps", cfg["fps"]))))
-                                self._emit(
-                                    "log",
-                                    f"Клиент {client_ip} готов: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS",
-                                )
-                            elif t == "config":
-                                cfg["quality"] = max(25, min(95, int(msg.get("quality", cfg["quality"]))))
-                                cfg["max_width"] = max(480, min(3840, int(msg.get("max_width", cfg["max_width"]))))
-                                cfg["fps"] = max(10, min(60, int(msg.get("fps", cfg["fps"]))))
-                            elif t == "ping":
-                                await ws.send(json.dumps({"type": "pong", "ts": msg.get("ts", 0)}))
-                            elif authed:
-                                handle_input_event(msg, ml, mt, mw, mh)
-
-                    async def send_loop():
-                        buf = io.BytesIO()
-                        frame_count = 0
-                        fps_t0 = time.monotonic()
-                        while not self._stop_event.is_set():
+            def capture_worker():
+                """Отдельный поток захвата и быстрого JPEG-сжатия с отбрасыванием устаревших кадров."""
+                buf = io.BytesIO()
+                seq = 0
+                try:
+                    with mss.mss() as sct:
+                        idx = monitor_idx if 1 <= monitor_idx < len(sct.monitors) else 1
+                        mon = sct.monitors[idx]
+                        while not session_stop.is_set() and not self._stop_event.is_set():
                             if not authed:
-                                await asyncio.sleep(0.05)
+                                time.sleep(0.03)
                                 continue
                             t0 = time.monotonic()
+                            q = cfg["quality"]
+                            mw_target = cfg["max_width"]
+                            fps_target = cfg["fps"]
+
                             shot = sct.grab(mon)
                             img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                            if img.width > cfg["max_width"]:
-                                nh = int(img.height * (cfg["max_width"] / img.width))
-                                img = img.resize((cfg["max_width"], nh), Image.BILINEAR)
+                            if img.width > mw_target:
+                                nh = max(2, int(img.height * (mw_target / img.width)))
+                                try:
+                                    img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR, reducing_gap=2.0)
+                                except TypeError:
+                                    img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR)
                             buf.seek(0)
                             buf.truncate()
-                            img.save(buf, format="JPEG", quality=cfg["quality"], optimize=False)
-                            await ws.send(buf.getvalue())
+                            img.save(
+                                buf,
+                                format="JPEG",
+                                quality=q,
+                                optimize=False,
+                                subsampling=2,
+                            )
+                            data = buf.getvalue()
+                            seq += 1
+                            with frame_lock:
+                                latest_frame["bytes"] = data
+                                latest_frame["seq"] = seq
+                            loop.call_soon_threadsafe(frame_ready.set)
 
-                            frame_count += 1
-                            now = time.monotonic()
-                            if now - fps_t0 >= 1.0:
-                                actual_fps = int(frame_count / max(0.001, now - fps_t0))
-                                self._emit("fps", actual_fps)
-                                frame_count = 0
-                                fps_t0 = now
+                            delay = max(0.0, (1.0 / max(10, fps_target)) - (time.monotonic() - t0))
+                            if delay > 0.001:
+                                time.sleep(delay)
+                except Exception as exc:
+                    if not session_stop.is_set():
+                        self._emit("log", f"Захват экрана остановлен: {exc}")
 
-                            delay = max(0.0, (1.0 / cfg["fps"]) - (time.monotonic() - t0))
-                            await asyncio.sleep(delay)
+            capture_thread = threading.Thread(target=capture_worker, daemon=True)
+            capture_thread.start()
 
-                    recv_task = asyncio.create_task(recv_loop())
-                    send_task = asyncio.create_task(send_loop())
-                    done, pending = await asyncio.wait(
-                        {recv_task, send_task}, return_when=asyncio.FIRST_COMPLETED
+            try:
+                if authed:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "ready",
+                                "host": socket.gethostname(),
+                                "width": mon_info["width"],
+                                "height": mon_info["height"],
+                            }
+                        )
                     )
-                    for task in pending:
-                        task.cancel()
-                    for task in done:
+
+                async def recv_loop():
+                    nonlocal authed, mouse_logged
+                    async for raw in ws:
+                        if not isinstance(raw, str):
+                            continue
+                        msg = json.loads(raw)
+                        t = msg.get("type")
+                        if t == "hello":
+                            if password and msg.get("password", "") != password:
+                                await ws.send(
+                                    json.dumps(
+                                        {"type": "error", "message": "Неверный пароль хоста"}
+                                    )
+                                )
+                                self._emit("log", f"Отказ {client_ip}: неверный пароль")
+                                await ws.close()
+                                return
+                            if not authed:
+                                authed = True
+                                await ws.send(
+                                    json.dumps(
+                                        {
+                                            "type": "ready",
+                                            "host": socket.gethostname(),
+                                            "width": mon_info["width"],
+                                            "height": mon_info["height"],
+                                        }
+                                    )
+                                )
+                            cfg["quality"] = max(25, min(92, int(msg.get("quality", cfg["quality"]))))
+                            cfg["max_width"] = max(480, min(3840, int(msg.get("max_width", cfg["max_width"]))))
+                            cfg["fps"] = max(10, min(60, int(msg.get("fps", cfg["fps"]))))
+                            self._emit(
+                                "log",
+                                f"Клиент {client_ip} готов: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS",
+                            )
+                        elif t == "config":
+                            cfg["quality"] = max(25, min(92, int(msg.get("quality", cfg["quality"]))))
+                            cfg["max_width"] = max(480, min(3840, int(msg.get("max_width", cfg["max_width"]))))
+                            cfg["fps"] = max(10, min(60, int(msg.get("fps", cfg["fps"]))))
+                            self._emit(
+                                "log",
+                                f"Поток обновлён: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS",
+                            )
+                        elif t == "ping":
+                            await ws.send(json.dumps({"type": "pong", "ts": msg.get("ts", 0)}))
+                        elif authed:
+                            if not mouse_logged and t in ("mouse_abs", "mouse_rel", "mouse_btn", "mouse_click"):
+                                mouse_logged = True
+                                self._emit("log", "Управление мышью активно")
+                            handle_input_event(
+                                msg,
+                                mon_info["left"],
+                                mon_info["top"],
+                                mon_info["width"],
+                                mon_info["height"],
+                            )
+
+                async def send_loop():
+                    last_sent_seq = 0
+                    frame_count = 0
+                    fps_t0 = time.monotonic()
+                    while not self._stop_event.is_set() and not session_stop.is_set():
                         try:
-                            task.result()
-                        except Exception:
-                            pass
+                            await asyncio.wait_for(frame_ready.wait(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            continue
+                        frame_ready.clear()
+                        with frame_lock:
+                            seq = latest_frame["seq"]
+                            data = latest_frame["bytes"]
+                        if not data or seq == last_sent_seq:
+                            continue
+                        last_sent_seq = seq
+                        await ws.send(data)
+
+                        frame_count += 1
+                        now = time.monotonic()
+                        if now - fps_t0 >= 1.0:
+                            actual_fps = int(frame_count / max(0.001, now - fps_t0))
+                            self._emit("fps", actual_fps)
+                            frame_count = 0
+                            fps_t0 = now
+
+                recv_task = asyncio.create_task(recv_loop())
+                send_task = asyncio.create_task(send_loop())
+                done, pending = await asyncio.wait(
+                    {recv_task, send_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                for task in done:
+                    try:
+                        task.result()
+                    except Exception:
+                        pass
             except Exception as exc:
                 self._emit("log", f"Сессия {client_ip} завершена: {exc}")
             finally:
+                session_stop.set()
                 reset_all_inputs()
                 active_clients = max(0, active_clients - 1)
                 self._emit("clients", active_clients)
@@ -1068,9 +1311,10 @@ class PulseDeckHostApp:
             grid,
             textvariable=self.quality_var,
             values=[
+                "Турбо (800px, Q38) — макс. FPS",
                 "Экономия (960px, Q45)",
-                "Баланс (1280px, Q68)",
-                "Ультра (1920px, Q86)",
+                "Баланс (1280px, Q62)",
+                "Ультра (1920px, Q82)",
             ],
             state="readonly",
         )
@@ -1230,11 +1474,13 @@ class PulseDeckHostApp:
 
     def _parse_quality(self):
         val = self.quality_var.get()
+        if "Турбо" in val:
+            return 38, 800
         if "Экономия" in val:
             return 45, 960
         if "Ультра" in val:
-            return 86, 1920
-        return 68, 1280
+            return 82, 1920
+        return 62, 1280
 
     def _toggle_tunnel(self):
         if self.tunnel.running:
