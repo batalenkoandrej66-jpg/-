@@ -1,0 +1,84 @@
+<resources>
+    <string name="app_name">PulseDeck</string>
+
+    <!-- Navigation -->
+    <string name="nav_pcs">ПК</string>
+    <string name="nav_controls">Управление</string>
+    <string name="nav_setup">Настройка</string>
+
+    <!-- PC Hub -->
+    <string name="hub_title">PulseDeck</string>
+    <string name="hub_subtitle">Удалённый рабочий стол и игры по IP</string>
+    <string name="action_add_pc">Добавить ПК</string>
+    <string name="action_scan_lan">Найти в сети</string>
+    <string name="action_stop_scan">Остановить</string>
+    <string name="action_connect">Подключиться</string>
+    <string name="action_wake_on_lan">Разбудить</string>
+    <string name="action_refresh_ping">Пинг</string>
+    <string name="action_edit">Изменить</string>
+    <string name="action_delete">Удалить</string>
+    <string name="action_host_guide">Гайд по хосту</string>
+    <string name="empty_hub_title">Добавьте свой первый ПК</string>
+    <string name="empty_hub_body">Укажите локальный IP-адрес компьютера или просканируйте Wi-Fi сеть, чтобы запустить стрим и играть с геймпада.</string>
+    <string name="recent_sessions_title">Последние сессии</string>
+    <string name="status_online">Онлайн</string>
+    <string name="status_offline">Офлайн</string>
+    <string name="status_checking">Проверка…</string>
+
+    <!-- Add/Edit PC Dialog -->
+    <string name="dialog_add_pc_title">Новый ПК</string>
+    <string name="dialog_edit_pc_title">Редактировать ПК</string>
+    <string name="field_pc_name">Название ПК</string>
+    <string name="field_ip_address">IP-адрес или хост</string>
+    <string name="field_port">Порт</string>
+    <string name="field_protocol">Протокол подключения</string>
+    <string name="field_password">Пароль или PIN (необязательно)</string>
+    <string name="field_mac_address">MAC-адрес для WoL (необязательно)</string>
+    <string name="field_default_mode">Режим управления при старте</string>
+    <string name="field_quality">Качество потока</string>
+    <string name="field_target_fps">Целевой FPS</string>
+    <string name="action_save">Сохранить</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="error_empty_name">Введите название ПК</string>
+    <string name="error_invalid_ip">Введите корректный IP-адрес или хост</string>
+    <string name="error_invalid_port">Порт должен быть от 1 до 65535</string>
+    <string name="error_invalid_mac">Формат MAC: AA:BB:CC:DD:EE:FF</string>
+
+    <!-- Controls Screen -->
+    <string name="controls_title">Управление</string>
+    <string name="controls_subtitle">Пресеты виртуального геймпада и мыши</string>
+    <string name="action_new_preset">Новый пресет</string>
+    <string name="preset_opacity">Прозрачность оверлея</string>
+    <string name="preset_scale">Размер контролов</string>
+    <string name="preset_mouse_sens">Чувствительность мыши</string>
+    <string name="preset_deadzone">Мёртвая зона стиков</string>
+    <string name="preset_invert_y">Инверсия оси Y (FPS)</string>
+    <string name="preset_haptics">Виброотклик кнопок</string>
+    <string name="preset_show_shoulders">Бамперы и триггеры (LB/RB/LT/RT)</string>
+    <string name="preset_show_dpad">Крестовина D-Pad</string>
+
+    <!-- Host Setup Screen -->
+    <string name="setup_title">Настройка ПК</string>
+    <string name="setup_subtitle">Запуск игрового хоста или VNC-сервера</string>
+    <string name="action_copy">Копировать</string>
+    <string name="copied_snackbar">Скопировано в буфер обмена</string>
+
+    <!-- Stream Session -->
+    <string name="mode_gamepad">Геймпад</string>
+    <string name="mode_touchpad">Тачпад</string>
+    <string name="mode_hybrid">Гибрид</string>
+    <string name="mode_view_only">Экран</string>
+    <string name="mouse_absolute">Абсолют</string>
+    <string name="mouse_relative">FPS</string>
+    <string name="scale_fit">Вписать</string>
+    <string name="scale_fill">Заполнить</string>
+    <string name="scale_original">1:1</string>
+    <string name="action_disconnect">Выйти</string>
+    <string name="action_retry">Повторить</string>
+    <string name="cd_hero_banner">Иллюстрация портативной игровой консоли и игрового ПК</string>
+    <string name="cd_host_banner">Иллюстрация игрового ПК с беспроводным сигналом</string>
+    <string name="cd_remote_frame">Видеопоток экрана удалённого ПК</string>
+    <string name="cd_toggle_hud">Показать или скрыть панель управления</string>
+    <string name="cd_more_options">Дополнительные действия</string>
+    <string name="cd_close">Закрыть</string>
+</resources>

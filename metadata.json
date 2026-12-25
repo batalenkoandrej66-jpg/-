@@ -1,0 +1,6 @@
+{
+  "name": "PulseDeck",
+  "description": "Удалённый рабочий стол и игровой клиент по IP с виртуальным геймпадом, тачпадом, Wake-on-LAN и поддержкой WebSocket/VNC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
