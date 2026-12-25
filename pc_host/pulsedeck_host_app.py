@@ -93,12 +93,38 @@ FALLBACK_KEYS = {
 }
 
 
+from concurrent.futures import ThreadPoolExecutor
 import platform
 import re
 import shutil
 import subprocess
 import urllib.request
 import zlib
+
+# Ускорители захвата и сжатия (автоматически используются при наличии, с безопасным откатом на mss + Pillow)
+try:
+    import numpy as _np  # type: ignore
+
+    _HAS_NP = True
+except Exception:
+    _np = None
+    _HAS_NP = False
+
+try:
+    import cv2 as _cv2  # type: ignore
+
+    _HAS_CV2 = True
+except Exception:
+    _cv2 = None
+    _HAS_CV2 = False
+
+try:
+    import dxcam as _dxcam  # type: ignore
+
+    _HAS_DXCAM = sys.platform.startswith("win")
+except Exception:
+    _dxcam = None
+    _HAS_DXCAM = False
 
 # Нативная DPI-осознанность на Windows, чтобы координаты мыши совпадали при 125%/150%/200% масштабе
 _IS_WIN = sys.platform.startswith("win")
@@ -642,12 +668,16 @@ class HostServerController:
             remote = getattr(ws, "remote_address", ("?", 0))
             client_ip = remote[0] if isinstance(remote, (list, tuple)) and remote else str(remote)
 
-            # Отключаем алгоритм Нейгла (TCP_NODELAY) для минимальной задержки мыши и кадров
+            # Отключаем алгоритм Нейгла (TCP_NODELAY) и расширяем буфер отправки (1 МБ) для высокого FPS
             try:
                 transport = getattr(ws, "transport", None)
                 raw_sock = transport.get_extra_info("socket") if transport else None
                 if raw_sock is not None:
                     raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    try:
+                        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -663,12 +693,13 @@ class HostServerController:
                 "true_color": def_true_color,
             }
             auto_tiers = [
-                (960, 52),
+                (854, 48),
+                (1080, 56),
                 (1280, 62),
-                (1600, 72),
-                (1920, 80),
+                (1600, 70),
+                (1920, 76),
             ]
-            auto_state = {"tier": 2, "slow": 0, "fast": 0}
+            auto_state = {"tier": 2, "slow": 0, "fast": 0, "rtt_ms": 25.0}
             authed = not bool(password)
             capture_state = {"idx": monitor_idx, "dirty": False}
             mon_info = {"left": 0, "top": 0, "width": 1920, "height": 1080}
@@ -780,17 +811,111 @@ class HostServerController:
 
             audio_streamer = ptools.WasapiAudioStreamer(_on_audio_packet, _on_audio_status)
 
+            def _encode_jpeg_bytes(frame_data, is_np_bgr: bool, mw_target: int, q: int, true_color: bool):
+                """Быстрое сжатие JPEG: SIMD OpenCV (4:2:0 по умолчанию) или Pillow в качестве резерва."""
+                if _HAS_CV2 and _HAS_NP and is_np_bgr:
+                    arr = frame_data
+                    h, w = arr.shape[:2]
+                    if w > mw_target:
+                        nh = max(2, int(h * (mw_target / float(w))))
+                        arr = _cv2.resize(arr, (mw_target, nh), interpolation=_cv2.INTER_LINEAR)
+                    params = [int(_cv2.IMWRITE_JPEG_QUALITY), int(q)]
+                    sf_key = getattr(_cv2, "IMWRITE_JPEG_SAMPLING_FACTOR", None)
+                    if sf_key is not None:
+                        if true_color:
+                            sf_val = getattr(_cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444", 0)
+                        else:
+                            sf_val = getattr(_cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_420", 0)
+                        if sf_val:
+                            params.extend([int(sf_key), int(sf_val)])
+                    ok, enc = _cv2.imencode(".jpg", arr, params)
+                    return enc.tobytes() if ok else None
+
+                # Резерв Pillow (4:2:0 для высокого FPS, 4:4:4 только при True Color)
+                img = frame_data
+                if img.width > mw_target:
+                    nh = max(2, int(img.height * (mw_target / img.width)))
+                    try:
+                        img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR, reducing_gap=2.0)
+                    except TypeError:
+                        img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR)
+                chroma = 0 if true_color else 2
+                local_buf = io.BytesIO()
+                img.save(local_buf, format="JPEG", quality=q, optimize=False, subsampling=chroma)
+                return local_buf.getvalue()
+
             def capture_worker():
-                """Поток захвата: zero-copy, пропуск статичных кадров, True Color 4:4:4 и до 144 FPS."""
-                buf = io.BytesIO()
-                seq = 0
+                """Многопоточный захват и сжатие: DXGI (dxcam) / MSS + параллельный OpenCV libjpeg-turbo."""
+                seq_counter = 0
                 last_sig = None
                 last_emit_time = 0.0
+                cpu_cnt = os.cpu_count() or 2
+                workers = 3 if cpu_cnt >= 6 else (2 if cpu_cnt >= 3 else 1)
+                pending_lock = threading.Lock()
+                pending_count = {"n": 0}
+                pool = ThreadPoolExecutor(max_workers=workers)
+
+                def _submit_encode(seq_id: int, payload, is_np_bgr: bool, mw_target: int, q: int, true_color: bool):
+                    def _job():
+                        try:
+                            data = _encode_jpeg_bytes(payload, is_np_bgr, mw_target, q, true_color)
+                            if data:
+                                with frame_lock:
+                                    if seq_id > latest_frame["seq"]:
+                                        latest_frame["bytes"] = data
+                                        latest_frame["seq"] = seq_id
+                                _notify_loop(frame_ready)
+                        except Exception:
+                            pass
+                        finally:
+                            with pending_lock:
+                                pending_count["n"] = max(0, pending_count["n"] - 1)
+
+                    with pending_lock:
+                        if pending_count["n"] >= workers + 1:
+                            return False
+                        pending_count["n"] += 1
+                    pool.submit(_job)
+                    return True
+
+                dx_cam = None
+                use_dxgi = False
+                dx_idx = max(0, capture_state["idx"] - 1)
+
+                def _try_open_dxcam(target_mon_idx: int):
+                    if not (_HAS_DXCAM and _HAS_NP and _HAS_CV2):
+                        return None
+                    try:
+                        cam = _dxcam.create(output_idx=max(0, target_mon_idx - 1), output_color="BGR")
+                        return cam
+                    except Exception:
+                        return None
+
+                def _close_dxcam():
+                    nonlocal dx_cam
+                    if dx_cam is not None:
+                        try:
+                            dx_cam.stop()
+                        except Exception:
+                            pass
+                        try:
+                            del dx_cam
+                        except Exception:
+                            pass
+                        dx_cam = None
+
                 try:
+                    dx_cam = _try_open_dxcam(capture_state["idx"])
+                    use_dxgi = dx_cam is not None
+                    cap_name = "DXGI" if use_dxgi else "MSS"
+                    enc_name = "OpenCV" if (_HAS_CV2 and _HAS_NP) else "Pillow"
+                    self._emit("log", f"Движок захвата: {cap_name}+{enc_name} ({workers} поток.)")
+
                     with mss.mss() as sct:
                         idx = capture_state["idx"] if 1 <= capture_state["idx"] < len(sct.monitors) else 1
                         mon = sct.monitors[idx]
                         capture_state["dirty"] = False
+                        dx_miss = 0
                         while not session_stop.is_set() and not self._stop_event.is_set():
                             if not authed:
                                 time.sleep(0.02)
@@ -800,6 +925,12 @@ class HostServerController:
                                 mon = sct.monitors[idx]
                                 capture_state["dirty"] = False
                                 last_sig = None
+                                if _HAS_DXCAM and idx - 1 != dx_idx:
+                                    _close_dxcam()
+                                    dx_idx = max(0, idx - 1)
+                                    dx_cam = _try_open_dxcam(idx)
+                                    use_dxgi = dx_cam is not None
+
                             t0 = time.monotonic()
                             if cfg["auto_quality"]:
                                 mw_target, q = auto_tiers[auto_state["tier"]]
@@ -807,52 +938,70 @@ class HostServerController:
                                 q = cfg["quality"]
                                 mw_target = cfg["max_width"]
                             fps_target = cfg["fps"]
+                            true_color = bool(cfg["true_color"])
+                            frame_interval = 1.0 / max(15, fps_target)
 
-                            shot = sct.grab(mon)
-                            sig = zlib.crc32(shot.raw[::509])
-                            if sig == last_sig and (t0 - last_emit_time) < 0.45:
-                                delay = max(0.001, (1.0 / max(15, fps_target)) - (time.monotonic() - t0))
-                                time.sleep(delay)
-                                continue
-                            last_sig = sig
-
-                            img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
-                            if img.width > mw_target:
-                                nh = max(2, int(img.height * (mw_target / img.width)))
+                            # Быстрый захват через DXGI (GPU) с автоматическим откатом на MSS
+                            captured_np = None
+                            if use_dxgi and dx_cam is not None:
                                 try:
-                                    img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR, reducing_gap=2.0)
-                                except TypeError:
-                                    img = img.resize((mw_target, nh), _RESAMPLE_BILINEAR)
+                                    fr = dx_cam.grab()
+                                    if fr is not None:
+                                        captured_np = fr
+                                        dx_miss = 0
+                                        last_emit_time = t0
+                                    else:
+                                        dx_miss += 1
+                                        if (t0 - last_emit_time) >= 0.45 and dx_miss > 40:
+                                            # Долго нет обновлений — делаем редкий кадр через MSS
+                                            shot = sct.grab(mon)
+                                            arr = _np.frombuffer(shot.bgra, dtype=_np.uint8).reshape(shot.height, shot.width, 4)
+                                            captured_np = arr[:, :, :3].copy()
+                                            last_emit_time = t0
+                                except Exception:
+                                    _close_dxcam()
+                                    use_dxgi = False
+                                    self._emit("log", "DXGI недоступен — переключение на MSS")
 
-                            if cfg["true_color"] or q >= 82:
-                                chroma = 0  # 4:4:4 максимальная чёткость текста и цветов
-                            elif q >= 62:
-                                chroma = 1  # 4:2:2 баланс скорости и чёткости
-                            else:
-                                chroma = 2  # 4:2:0 экономия канала
-                            buf.seek(0)
-                            buf.truncate()
-                            img.save(
-                                buf,
-                                format="JPEG",
-                                quality=q,
-                                optimize=False,
-                                subsampling=chroma,
-                            )
-                            data = buf.getvalue()
-                            seq += 1
-                            last_emit_time = t0
-                            with frame_lock:
-                                latest_frame["bytes"] = data
-                                latest_frame["seq"] = seq
-                            _notify_loop(frame_ready)
+                            if captured_np is not None:
+                                seq_counter += 1
+                                _submit_encode(seq_counter, captured_np, True, mw_target, q, true_color)
+                            elif not use_dxgi:
+                                shot = sct.grab(mon)
+                                if _HAS_NP and _HAS_CV2:
+                                    arr = _np.frombuffer(shot.bgra, dtype=_np.uint8).reshape(shot.height, shot.width, 4)
+                                    sig = zlib.crc32(arr[::48, ::48, 0].tobytes())
+                                    if sig == last_sig and (t0 - last_emit_time) < 0.45:
+                                        delay = max(0.001, frame_interval - (time.monotonic() - t0))
+                                        time.sleep(delay)
+                                        continue
+                                    last_sig = sig
+                                    # Копируем только 3 канала BGR для безопасного параллельного сжатия
+                                    bgr_copy = arr[:, :, :3].copy()
+                                    last_emit_time = t0
+                                    seq_counter += 1
+                                    _submit_encode(seq_counter, bgr_copy, True, mw_target, q, true_color)
+                                else:
+                                    sig = zlib.crc32(shot.raw[::2039])
+                                    if sig == last_sig and (t0 - last_emit_time) < 0.45:
+                                        delay = max(0.001, frame_interval - (time.monotonic() - t0))
+                                        time.sleep(delay)
+                                        continue
+                                    last_sig = sig
+                                    img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1).copy()
+                                    last_emit_time = t0
+                                    seq_counter += 1
+                                    _submit_encode(seq_counter, img, False, mw_target, q, true_color)
 
-                            delay = (1.0 / max(15, fps_target)) - (time.monotonic() - t0)
-                            if delay > 0.0015:
+                            delay = frame_interval - (time.monotonic() - t0)
+                            if delay > 0.001:
                                 time.sleep(delay)
                 except Exception as exc:
                     if not session_stop.is_set():
                         self._emit("log", f"Захват экрана остановлен: {exc}")
+                finally:
+                    _close_dxcam()
+                    pool.shutdown(wait=False)
 
             capture_thread = threading.Thread(target=capture_worker, daemon=True)
             capture_thread.start()
@@ -928,17 +1077,18 @@ class HostServerController:
                             if ack_state["times"]:
                                 sent_t = ack_state["times"].popleft()
                                 rtt_ms = (time.monotonic() - sent_t) * 1000.0
+                                auto_state["rtt_ms"] = (auto_state["rtt_ms"] * 0.7) + (rtt_ms * 0.3)
                                 if cfg["auto_quality"]:
-                                    if rtt_ms > 180.0:
+                                    if auto_state["rtt_ms"] > 115.0:
                                         auto_state["slow"] += 1
                                         auto_state["fast"] = 0
                                         if auto_state["slow"] >= 3 and auto_state["tier"] > 0:
                                             auto_state["tier"] -= 1
                                             auto_state["slow"] = 0
-                                    elif rtt_ms < 60.0:
+                                    elif auto_state["rtt_ms"] < 45.0:
                                         auto_state["fast"] += 1
                                         auto_state["slow"] = 0
-                                        if auto_state["fast"] >= 12 and auto_state["tier"] < len(auto_tiers) - 1:
+                                        if auto_state["fast"] >= 10 and auto_state["tier"] < len(auto_tiers) - 1:
                                             auto_state["tier"] += 1
                                             auto_state["fast"] = 0
                             ack_event.set()
@@ -1123,17 +1273,19 @@ class HostServerController:
                     last_sent_seq = 0
                     frame_count = 0
                     fps_t0 = time.monotonic()
-                    max_in_flight = 2
                     while not self._stop_event.is_set() and not session_stop.is_set():
+                        # Адаптивное окно (4–6 кадров в полёте), чтобы RTT не резал FPS до 25-30
+                        cur_rtt = auto_state["rtt_ms"]
+                        max_in_flight = 6 if cur_rtt > 45.0 else 4
                         if ack_state["enabled"] and ack_state["in_flight"] >= max_in_flight:
                             ack_event.clear()
                             try:
-                                await asyncio.wait_for(ack_event.wait(), timeout=0.12)
+                                await asyncio.wait_for(ack_event.wait(), timeout=0.04)
                             except asyncio.TimeoutError:
-                                ack_state["in_flight"] = 0
+                                ack_state["in_flight"] = max(0, ack_state["in_flight"] - 1)
                             continue
                         try:
-                            await asyncio.wait_for(frame_ready.wait(), timeout=0.5)
+                            await asyncio.wait_for(frame_ready.wait(), timeout=0.25)
                         except asyncio.TimeoutError:
                             continue
                         frame_ready.clear()
@@ -1458,7 +1610,7 @@ class PulseDeckHostApp:
         self.port_var = tk.StringVar(value="8765")
         self.password_var = tk.StringVar(value="")
         self.monitor_var = tk.StringVar(value=self.monitors[0][1])
-        self.quality_var = tk.StringVar(value="Баланс 1080p HQ (1920px, Q78)")
+        self.quality_var = tk.StringVar(value="Авто (адаптивное качество)")
         self.fps_var = tk.StringVar(value="120")
         self.status_var = tk.StringVar(value="ОСТАНОВЛЕН")
         self.clients_var = tk.StringVar(value="0")
@@ -1953,14 +2105,14 @@ class PulseDeckHostApp:
     def _parse_quality(self):
         val = self.quality_var.get()
         if "Авто" in val:
-            return 76, 1600, True
+            return 62, 1280, True
         if "4K" in val:
-            return 88, 3840, False
+            return 85, 3840, False
         if "2K" in val:
-            return 84, 2560, False
+            return 80, 2560, False
         if "Скорость" in val:
-            return 65, 1280, False
-        return 78, 1920, False
+            return 58, 1280, False
+        return 72, 1600, False
 
     def _update_tools_status(self):
         a = "вкл" if self._audio_active else "выкл"

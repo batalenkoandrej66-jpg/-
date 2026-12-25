@@ -65,6 +65,10 @@ class PulseDeckWsClient(
     private var closedByClient: Boolean = false
     @Volatile
     private var activeNetworkLabel: String = "Wi-Fi"
+    @Volatile
+    private var useTrueColorDecode: Boolean = false
+    @Volatile
+    private var lastBitmapConfig: Bitmap.Config = Bitmap.Config.RGB_565
 
     private val frameCounter = AtomicInteger(0)
     private val bytesReceivedInWindow = AtomicLong(0L)
@@ -190,6 +194,7 @@ class PulseDeckWsClient(
                 }
                 latestFrameBytes.set(arr)
                 frameSignal.trySend(Unit)
+                // Немедленный лёгкий ack без блокировки декодера
                 ws.send("""{"type":"ack"}""")
             }
 
@@ -455,11 +460,19 @@ class PulseDeckWsClient(
         if (data.isEmpty()) return
         try {
             val decodeStart = System.nanoTime()
+            val desiredConfig = if (useTrueColorDecode) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+            if (desiredConfig != lastBitmapConfig) {
+                lastBitmapConfig = desiredConfig
+                for (i in bitmapRing.indices) {
+                    bitmapRing[i] = null
+                }
+            }
             val reusable = bitmapRing[bitmapRingIdx]
             val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredConfig = desiredConfig
                 inMutable = true
-                if (reusable != null && !reusable.isRecycled) {
+                inDither = false
+                if (reusable != null && !reusable.isRecycled && reusable.config == desiredConfig) {
                     inBitmap = reusable
                     inSampleSize = 1
                 }
@@ -468,8 +481,9 @@ class PulseDeckWsClient(
                 BitmapFactory.decodeByteArray(data, 0, data.size, opts)
             } catch (_: IllegalArgumentException) {
                 val fallbackOpts = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inPreferredConfig = desiredConfig
                     inMutable = true
+                    inDither = false
                 }
                 BitmapFactory.decodeByteArray(data, 0, data.size, fallbackOpts)
             } ?: return
@@ -648,6 +662,7 @@ class PulseDeckWsClient(
                 payload.put("value", event.text)
             }
             is RemoteInputEvent.ConfigUpdate -> {
+                useTrueColorDecode = event.trueColor
                 payload.put("type", "config")
                 payload.put("quality", event.jpegQuality)
                 payload.put("max_width", event.maxWidth)

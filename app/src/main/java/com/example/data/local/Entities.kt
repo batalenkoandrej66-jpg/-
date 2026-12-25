@@ -23,12 +23,12 @@ enum class StreamQuality(
     val maxWidth: Int,
     val isAuto: Boolean = false
 ) {
-    AUTO("Авто", "Auto", 76, 1600, isAuto = true),
-    ULTRA_4K("Ультра 4K", "4K", 88, 3840),
-    HIGH_2K("Высокое 2K", "2K", 84, 2560),
-    BALANCED_1080P_HQ("1080p HQ", "1080p HQ", 78, 1920),
-    PERFORMANCE_1080P("Скорость", "1080p", 65, 1280),
-    CUSTOM("Своё", "Custom", 78, 1920)
+    AUTO("Авто", "Auto", 62, 1280, isAuto = true),
+    ULTRA_4K("Ультра 4K", "4K", 85, 3840),
+    HIGH_2K("Высокое 2K", "2K", 80, 2560),
+    BALANCED_1080P_HQ("Баланс", "1600p", 72, 1600),
+    PERFORMANCE_1080P("Скорость", "1280p", 58, 1280),
+    CUSTOM("Своё", "Custom", 72, 1600)
 }
 
 enum class MouseMode(val displayName: String) {
@@ -52,7 +52,7 @@ data class PcProfileEntity(
     val macAddress: String = "",
     val password: String = "",
     val defaultControlMode: String = ControlMode.GAMEPAD.name,
-    val targetQuality: String = StreamQuality.BALANCED_1080P_HQ.name,
+    val targetQuality: String = StreamQuality.AUTO.name,
     val targetFps: Int = 120,
     val presetId: Long = 1L,
     val lastConnectedAt: Long = 0L,

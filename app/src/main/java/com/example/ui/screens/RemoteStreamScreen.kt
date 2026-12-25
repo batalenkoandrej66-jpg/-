@@ -287,7 +287,7 @@ fun RemoteStreamScreen(
                                 bitmap = s.frame.asImageBitmap(),
                                 contentDescription = stringResource(R.string.cd_remote_frame),
                                 contentScale = contentScale,
-                                filterQuality = FilterQuality.High,
+                                filterQuality = FilterQuality.Low,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer(
