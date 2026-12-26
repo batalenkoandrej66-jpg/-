@@ -28,6 +28,20 @@ interface PcProfileDao {
     @Query("UPDATE pc_profiles SET lastConnectedAt = :timestamp, lastLatencyMs = :latencyMs WHERE id = :id")
     suspend fun markConnected(id: Long, timestamp: Long, latencyMs: Int)
 
+    @Query(
+        """
+        UPDATE pc_profiles
+        SET hostId = CASE WHEN :hostId != '' THEN :hostId ELSE hostId END,
+            macAddress = CASE WHEN :macAddress != '' THEN :macAddress ELSE macAddress END,
+            tailscaleIp = CASE WHEN :tailscaleIp != '' THEN :tailscaleIp ELSE tailscaleIp END
+        WHERE id = :id
+        """
+    )
+    suspend fun updateHostIdentity(id: Long, hostId: String, macAddress: String, tailscaleIp: String)
+
+    @Query("UPDATE pc_profiles SET ipAddress = :ipAddress, port = :port, lastLatencyMs = :latencyMs WHERE id = :id")
+    suspend fun updateEndpoint(id: Long, ipAddress: String, port: Int, latencyMs: Int)
+
     @Delete
     suspend fun delete(profile: PcProfileEntity)
 }

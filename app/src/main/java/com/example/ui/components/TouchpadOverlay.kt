@@ -7,18 +7,25 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -28,8 +35,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -59,8 +70,13 @@ fun TouchpadOverlay(
     onInput: (RemoteInputEvent) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptics = LocalHapticFeedback.current
     var cursorIndicator by remember { mutableStateOf<Offset?>(null) }
+    var virtualCursorPos by remember { mutableStateOf<Offset?>(null) }
     var cursorActive by remember { mutableStateOf(false) }
+    var dragHolding by remember { mutableStateOf(false) }
+    var lastSingleTapUpMs by remember { mutableLongStateOf(0L) }
+    var lastSingleTapPos by remember { mutableStateOf(Offset.Zero) }
 
     fun mapToRemoteNormalized(pos: Offset, viewW: Int, viewH: Int): Pair<Float, Float> {
         val vw = viewW.coerceAtLeast(1).toFloat()
@@ -115,10 +131,13 @@ fun TouchpadOverlay(
                 ) {
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = passThrough)
+                        val downTimeMs = firstDown.uptimeMillis
                         val primaryId = firstDown.id
                         var lastPos = firstDown.position
                         var totalMoved = 0f
                         var secondFingerSeen = false
+                        var longPressRightFired = false
+                        var isDoubleTapDrag = false
                         var prevPinchDist = -1f
                         var prevCentroid: Offset? = null
                         var curZoom = zoomScale
@@ -127,7 +146,27 @@ fun TouchpadOverlay(
                         cursorActive = true
                         cursorIndicator = firstDown.position
 
-                        if (mouseMode == MouseMode.ABSOLUTE && curZoom <= 1.01f) {
+                        if (mouseMode == MouseMode.RELATIVE && virtualCursorPos == null) {
+                            virtualCursorPos = Offset(size.width / 2f, size.height / 2f)
+                        }
+
+                        // Двойной тап и удержание -> захват ЛКМ (перетаскивание окон / файлов как в StarDesk)
+                        val sinceLastTap = downTimeMs - lastSingleTapUpMs
+                        val distFromLastTap = hypot(
+                            firstDown.position.x - lastSingleTapPos.x,
+                            firstDown.position.y - lastSingleTapPos.y
+                        )
+                        if (sinceLastTap in 1L..320L && distFromLastTap < 72f) {
+                            isDoubleTapDrag = true
+                            dragHolding = true
+                            lastSingleTapUpMs = 0L
+                            if (mouseMode == MouseMode.ABSOLUTE && curZoom <= 1.01f) {
+                                val (nx, ny) = mapToRemoteNormalized(firstDown.position, size.width, size.height)
+                                onInput(RemoteInputEvent.MouseMoveAbsolute(nx, ny))
+                            }
+                            onInput(RemoteInputEvent.MouseButtonState(MouseButton.LEFT, true))
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        } else if (mouseMode == MouseMode.ABSOLUTE && curZoom <= 1.01f) {
                             val (nx, ny) = mapToRemoteNormalized(firstDown.position, size.width, size.height)
                             onInput(RemoteInputEvent.MouseMoveAbsolute(nx, ny))
                         }
@@ -137,6 +176,11 @@ fun TouchpadOverlay(
                             val activeChanges = event.changes.filter { it.pressed }
                             if (activeChanges.size >= 2) {
                                 secondFingerSeen = true
+                                if (isDoubleTapDrag) {
+                                    isDoubleTapDrag = false
+                                    dragHolding = false
+                                    onInput(RemoteInputEvent.MouseButtonState(MouseButton.LEFT, false))
+                                }
                                 val p1 = activeChanges[0].position
                                 val p2 = activeChanges[1].position
                                 val dist = hypot(p2.x - p1.x, p2.y - p1.y)
@@ -146,7 +190,7 @@ fun TouchpadOverlay(
                                     val ratio = dist / prevPinchDist
                                     val nextZoom = (curZoom * ratio).coerceIn(1f, 4f)
                                     val deltaC = centroid - prevCentroid!!
-                                    // Если щипок заметный — зумим и панорамируем; иначе скролл
+                                    // Если щипок заметный — зумим и панорамируем; иначе плавная прокрутка колесом
                                     if (abs(ratio - 1f) > 0.015f || curZoom > 1.04f) {
                                         val maxPanX = (size.width * (nextZoom - 1f)) / 2f
                                         val maxPanY = (size.height * (nextZoom - 1f)) / 2f
@@ -154,11 +198,11 @@ fun TouchpadOverlay(
                                         curPanX = (curPanX + deltaC.x).coerceIn(-maxPanX, maxPanX)
                                         curPanY = (curPanY + deltaC.y).coerceIn(-maxPanY, maxPanY)
                                         onZoomPanChange(curZoom, curPanX, curPanY)
-                                    } else if (abs(deltaC.y) > 2.5f) {
-                                        onInput(RemoteInputEvent.MouseScroll(-deltaC.y * 1.4f))
+                                    } else if (abs(deltaC.y) > 2.0f) {
+                                        onInput(RemoteInputEvent.MouseScroll(-deltaC.y * 1.8f))
                                     }
-                                } else if (prevCentroid != null && abs(centroid.y - prevCentroid!!.y) > 2.5f) {
-                                    onInput(RemoteInputEvent.MouseScroll(-(centroid.y - prevCentroid!!.y) * 1.4f))
+                                } else if (prevCentroid != null && abs(centroid.y - prevCentroid!!.y) > 2.0f) {
+                                    onInput(RemoteInputEvent.MouseScroll(-(centroid.y - prevCentroid!!.y) * 1.8f))
                                 }
 
                                 prevPinchDist = dist
@@ -177,17 +221,37 @@ fun TouchpadOverlay(
                             totalMoved += hypot(dx, dy)
                             cursorIndicator = change.position
 
-                            if (!secondFingerSeen) {
+                            // Долгое нажатие без движения (~420 мс) = ПКМ с тактильной отдачей
+                            if (!secondFingerSeen && !isDoubleTapDrag && !longPressRightFired &&
+                                totalMoved < 16f && (change.uptimeMillis - downTimeMs) >= 420L
+                            ) {
+                                longPressRightFired = true
+                                if (mouseMode == MouseMode.ABSOLUTE) {
+                                    val (nx, ny) = mapToRemoteNormalized(change.position, size.width, size.height)
+                                    onInput(RemoteInputEvent.MouseMoveAbsolute(nx, ny))
+                                }
+                                onInput(RemoteInputEvent.MouseClick(MouseButton.RIGHT))
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+
+                            if (!secondFingerSeen && !longPressRightFired) {
                                 if (mouseMode == MouseMode.ABSOLUTE) {
                                     val (nx, ny) = mapToRemoteNormalized(change.position, size.width, size.height)
                                     onInput(RemoteInputEvent.MouseMoveAbsolute(nx, ny))
                                 } else {
                                     val adjDy = if (invertYAxis) -dy else dy
                                     if (dx != 0f || adjDy != 0f) {
+                                        val sdx = dx * sensitivity
+                                        val sdy = adjDy * sensitivity
+                                        val cur = virtualCursorPos ?: Offset(size.width / 2f, size.height / 2f)
+                                        virtualCursorPos = Offset(
+                                            (cur.x + sdx).coerceIn(0f, size.width.toFloat()),
+                                            (cur.y + sdy).coerceIn(0f, size.height.toFloat())
+                                        )
                                         onInput(
                                             RemoteInputEvent.MouseMoveRelative(
-                                                dx = dx * sensitivity,
-                                                dy = adjDy * sensitivity
+                                                dx = sdx,
+                                                dy = sdy
                                             )
                                         )
                                     }
@@ -197,16 +261,24 @@ fun TouchpadOverlay(
                             if (!change.pressed) break
                         }
 
+                        if (isDoubleTapDrag) {
+                            dragHolding = false
+                            onInput(RemoteInputEvent.MouseButtonState(MouseButton.LEFT, false))
+                        }
+
                         cursorActive = false
-                        if (totalMoved < 20f) {
+                        if (totalMoved < 20f && !longPressRightFired && !isDoubleTapDrag) {
                             if (secondFingerSeen) {
                                 onInput(RemoteInputEvent.MouseClick(MouseButton.RIGHT))
+                                lastSingleTapUpMs = 0L
                             } else {
                                 if (mouseMode == MouseMode.ABSOLUTE) {
                                     val (nx, ny) = mapToRemoteNormalized(lastPos, size.width, size.height)
                                     onInput(RemoteInputEvent.MouseMoveAbsolute(nx, ny))
                                 }
                                 onInput(RemoteInputEvent.MouseClick(MouseButton.LEFT))
+                                lastSingleTapUpMs = System.currentTimeMillis()
+                                lastSingleTapPos = lastPos
                             }
                         }
                     }
@@ -214,16 +286,48 @@ fun TouchpadOverlay(
         )
 
         val indicator = cursorIndicator
+        val vCursor = virtualCursorPos
         val accentColor = MaterialTheme.colorScheme.primary
-        if (indicator != null && cursorActive) {
+        val dragAccent = MaterialTheme.colorScheme.secondary
+
+        // Плавный виртуальный курсор-стрелка в режиме трекпада (как в StarDesk)
+        if (mouseMode == MouseMode.RELATIVE && vCursor != null) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val tip = vCursor
+                val arrow = Path().apply {
+                    moveTo(tip.x, tip.y)
+                    lineTo(tip.x, tip.y + 26f)
+                    lineTo(tip.x + 7f, tip.y + 20f)
+                    lineTo(tip.x + 12f, tip.y + 30f)
+                    lineTo(tip.x + 16f, tip.y + 28f)
+                    lineTo(tip.x + 11f, tip.y + 18f)
+                    lineTo(tip.x + 19f, tip.y + 18f)
+                    close()
+                }
+                if (dragHolding || cursorActive) {
+                    drawCircle(
+                        color = (if (dragHolding) dragAccent else accentColor).copy(alpha = 0.25f),
+                        radius = if (dragHolding) 24f else 16f,
+                        center = tip
+                    )
+                }
+                drawPath(path = arrow, color = Color.White, style = Fill)
+                drawPath(
+                    path = arrow,
+                    color = if (dragHolding) dragAccent else accentColor,
+                    style = Stroke(width = 2.6f)
+                )
+            }
+        } else if (indicator != null && cursorActive) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val ringColor = if (dragHolding) dragAccent else accentColor
                 drawCircle(
-                    color = accentColor.copy(alpha = 0.25f),
-                    radius = 22f,
+                    color = ringColor.copy(alpha = 0.25f),
+                    radius = if (dragHolding) 26f else 22f,
                     center = indicator
                 )
                 drawCircle(
-                    color = accentColor.copy(alpha = 0.9f),
+                    color = ringColor.copy(alpha = 0.92f),
                     radius = 10f,
                     center = indicator,
                     style = Stroke(width = 3f)
@@ -231,14 +335,14 @@ fun TouchpadOverlay(
             }
         }
 
-        // Компактные круглые кнопки ЛКМ / ПКМ снизу по центру в стиле StarDesk
+        // Компактные кнопки ЛКМ / Колесо / ПКМ снизу по центру в стиле StarDesk
         if (showButtons) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 14.dp)
                     .alpha(opacity.coerceAtLeast(0.55f)),
-                horizontalArrangement = Arrangement.spacedBy(26.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 CircularMouseButton(
@@ -247,6 +351,15 @@ fun TouchpadOverlay(
                     tag = "mouse_lmb",
                     onPressChanged = { pressed ->
                         onInput(RemoteInputEvent.MouseButtonState(MouseButton.LEFT, pressed))
+                    }
+                )
+                MiddleScrollPill(
+                    accent = MaterialTheme.colorScheme.secondary,
+                    onScroll = { dy ->
+                        onInput(RemoteInputEvent.MouseScroll(dy))
+                    },
+                    onMiddleClick = {
+                        onInput(RemoteInputEvent.MouseClick(MouseButton.MIDDLE))
                     }
                 )
                 CircularMouseButton(
@@ -258,6 +371,76 @@ fun TouchpadOverlay(
                     }
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun MiddleScrollPill(
+    accent: Color,
+    onScroll: (Float) -> Unit,
+    onMiddleClick: () -> Unit
+) {
+    var active by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .width(48.dp)
+            .height(54.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(
+                if (active) accent.copy(alpha = 0.45f) else Color(0xFF1E242E).copy(alpha = 0.78f)
+            )
+            .border(
+                width = 1.2.dp,
+                color = if (active) accent else Color.White.copy(alpha = 0.24f),
+                shape = RoundedCornerShape(24.dp)
+            )
+            .testTag("mouse_scroll_pill")
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val id = down.id
+                    var lastY = down.position.y
+                    var moved = 0f
+                    active = true
+                    down.consume()
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == id } ?: break
+                        val dy = change.position.y - lastY
+                        lastY = change.position.y
+                        moved += abs(dy)
+                        if (abs(dy) > 1.2f) {
+                            onScroll(-dy * 4.5f)
+                        }
+                        change.consume()
+                        if (!change.pressed) break
+                    }
+                    active = false
+                    if (moved < 10f) {
+                        onMiddleClick()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowUp,
+                contentDescription = "Прокрутка вверх",
+                tint = if (active) Color(0xFF0A0E14) else accent,
+                modifier = Modifier.size(16.dp)
+            )
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "Прокрутка вниз",
+                tint = if (active) Color(0xFF0A0E14) else accent,
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }

@@ -291,6 +291,13 @@ fun AddEditPcDialog(
                             }
                             if (parsed.useTls != useTls) {
                                 useTls = parsed.useTls
+                                if (!parsed.useTls && port == "443") {
+                                    port = RemoteProtocol.PULSEDECK_WS.defaultPort.toString()
+                                    portError = null
+                                } else if (parsed.useTls && port == RemoteProtocol.PULSEDECK_WS.defaultPort.toString()) {
+                                    port = "443"
+                                    portError = null
+                                }
                             }
                             ipError = null
                         },
@@ -329,29 +336,47 @@ fun AddEditPcDialog(
                 }
 
                 if (protocol == RemoteProtocol.PULSEDECK_WS) {
-                    FilterChip(
-                        selected = useTls,
-                        onClick = {
-                            val next = !useTls
-                            useTls = next
-                            if (next && port == RemoteProtocol.PULSEDECK_WS.defaultPort.toString()) {
-                                port = "443"
-                            } else if (!next && port == "443") {
-                                port = RemoteProtocol.PULSEDECK_WS.defaultPort.toString()
-                            }
-                        },
-                        label = {
-                            Text(
-                                if (useTls) "Интернет-режим: wss:// (TLS включён)"
-                                else "Включить интернет-режим wss:// (TLS)"
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.tertiary
-                        ),
-                        modifier = Modifier.testTag("toggle_tls_chip")
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = !useTls,
+                            onClick = {
+                                useTls = false
+                                if (port == "443") {
+                                    port = RemoteProtocol.PULSEDECK_WS.defaultPort.toString()
+                                    portError = null
+                                }
+                            },
+                            label = { Text("Локально (IP / ws://)", maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mode_ws_chip")
+                        )
+                        FilterChip(
+                            selected = useTls,
+                            onClick = {
+                                useTls = true
+                                if (port == RemoteProtocol.PULSEDECK_WS.defaultPort.toString()) {
+                                    port = "443"
+                                    portError = null
+                                }
+                            },
+                            label = { Text("Интернет (wss://)", maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.tertiary
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("toggle_tls_chip")
+                        )
+                    }
                 }
 
                 OutlinedTextField(
@@ -501,12 +526,20 @@ fun AddEditPcDialog(
                     macError = if (!NetworkValidators.isValidMac(trimmedMac)) errMac else null
 
                     if (nameError == null && ipError == null && portError == null && macError == null) {
+                        val isPlainIp = NetworkValidators.isIpv4(trimmedIp)
+                        val effectiveUseTls = protocol == RemoteProtocol.PULSEDECK_WS && useTls && !isPlainIp
+                        val parsedPort = trimmedPort.toInt()
+                        val effectivePort = if (!effectiveUseTls && parsedPort == 443 && isPlainIp) {
+                            RemoteProtocol.PULSEDECK_WS.defaultPort
+                        } else {
+                            parsedPort
+                        }
                         onSave(
                             PcProfileEntity(
                                 id = initial?.id ?: 0L,
                                 name = trimmedName,
                                 ipAddress = trimmedIp,
-                                port = trimmedPort.toInt(),
+                                port = effectivePort,
                                 protocol = protocol.name,
                                 macAddress = trimmedMac,
                                 password = password,
@@ -516,7 +549,10 @@ fun AddEditPcDialog(
                                 presetId = selectedPresetId,
                                 lastConnectedAt = initial?.lastConnectedAt ?: 0L,
                                 lastLatencyMs = initial?.lastLatencyMs ?: -1,
-                                useTls = useTls && protocol == RemoteProtocol.PULSEDECK_WS
+                                useTls = effectiveUseTls,
+                                hostId = initial?.hostId ?: "",
+                                tailscaleIp = initial?.tailscaleIp ?: "",
+                                autoWake = initial?.autoWake ?: false
                             )
                         )
                     }

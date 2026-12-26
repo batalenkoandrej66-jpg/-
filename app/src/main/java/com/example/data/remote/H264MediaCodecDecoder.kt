@@ -1,15 +1,16 @@
 package com.example.data.remote
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
 import java.util.ArrayDeque
 
 /**
- * Hardware low-latency H.264 decoder (MediaCodec -> Surface).
- * Keeps zero output buffering and waits for an IDR keyframe after attach or loss
- * so video starts cleanly without corruption or latency buildup.
+ * Hardware low-latency H.264 decoder (MediaCodec -> SurfaceView).
+ * Prefers real hardware decoders, falls back cleanly if a budget SoC rejects vendor flags,
+ * drops stale queued output frames, and waits for IDR after attach or loss.
  */
 class H264MediaCodecDecoder(
     private val onFrameRendered: (decodeMs: Int, encMs: Int, width: Int, height: Int) -> Unit,
@@ -26,6 +27,8 @@ class H264MediaCodecDecoder(
     private var hasRenderedFrame: Boolean = false
     private val bufferInfo = MediaCodec.BufferInfo()
     private val pendingMeta = ArrayDeque<Pair<Long, Int>>() // (submitNanoTime, encMs)
+    private var cachedHwDecoderName: String? = null
+    private var hwLookupDone: Boolean = false
 
     @Volatile
     var isConfigured: Boolean = false
@@ -66,42 +69,96 @@ class H264MediaCodecDecoder(
         }
     }
 
-    private fun tryConfigureUnlocked(width: Int, height: Int): Boolean {
-        val targetSurface = surface ?: return false
-        if (!targetSurface.isValid) return false
-        releaseCodecUnlocked()
-        return try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
-                runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
-                runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, 120) }
+    private fun findHardwareAvcDecoderName(): String? {
+        if (hwLookupDone) return cachedHwDecoderName
+        hwLookupDone = true
+        cachedHwDecoderName = runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            var fallbackHw: String? = null
+            for (info in list.codecInfos) {
+                if (info.isEncoder) continue
+                val supportsAvc = info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
+                if (!supportsAvc) continue
+                val name = info.name
+                val lower = name.lowercase()
+                val isSoftware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isSoftwareOnly
+                } else {
+                    lower.startsWith("omx.google.") || lower.startsWith("c2.android.") || lower.contains(".sw.")
+                }
+                if (isSoftware) continue
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isHardwareAccelerated) {
+                    return@runCatching name
+                }
+                if (fallbackHw == null) fallbackHw = name
+            }
+            fallbackHw
+        }.getOrNull()
+        return cachedHwDecoderName
+    }
+
+    private fun buildFormat(width: Int, height: Int, aggressiveLowLatency: Boolean): MediaFormat {
+        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
+            runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
+            if (aggressiveLowLatency) {
+                // Request 60/90 operating rate cautiously — some budget SoCs reject 120
+                runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, 60) }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     runCatching { setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     runCatching { setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 1) }
                 }
-                // Vendor low-latency hints (ignored harmlessly where unsupported)
+                // Vendor low-latency hints (Qualcomm + MediaTek + RTC; safely ignored if unsupported)
                 runCatching { setInteger("vendor.qti-ext-dec-low-latency.enable", 1) }
                 runCatching { setInteger("vendor.rtc-ext-dec-low-latency.enable", 1) }
+                runCatching { setInteger("vendor.mtk.low-latency", 1) }
+                runCatching { setInteger("vdec-lowlatency", 1) }
             }
-            val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            dec.configure(format, targetSurface, null, 0)
+        }
+    }
+
+    private fun tryStartWith(targetSurface: Surface, width: Int, height: Int, aggressive: Boolean): MediaCodec? {
+        val hwName = findHardwareAvcDecoderName()
+        var dec: MediaCodec? = null
+        return try {
+            dec = if (hwName != null) {
+                runCatching { MediaCodec.createByCodecName(hwName) }
+                    .getOrElse { MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC) }
+            } else {
+                MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            }
+            dec.configure(buildFormat(width, height, aggressive), targetSurface, null, 0)
             dec.start()
-            codec = dec
+            dec
+        } catch (_: Throwable) {
+            runCatching { dec?.stop() }
+            runCatching { dec?.release() }
+            null
+        }
+    }
+
+    private fun tryConfigureUnlocked(width: Int, height: Int): Boolean {
+        val targetSurface = surface ?: return false
+        if (!targetSurface.isValid) return false
+        releaseCodecUnlocked()
+        // Try low-latency config first; on budget SoCs that reject vendor keys, fall back to clean HW config
+        val started = tryStartWith(targetSurface, width, height, aggressive = true)
+            ?: tryStartWith(targetSurface, width, height, aggressive = false)
+        if (started != null) {
+            codec = started
             isConfigured = true
             awaitingKeyframe = true
             failureCount = 0
             pendingMeta.clear()
-            true
-        } catch (t: Throwable) {
-            releaseCodecUnlocked()
-            failureCount++
-            if (failureCount >= 3) {
-                onDecoderFailed(t.localizedMessage ?: "MediaCodec init failed")
-            }
-            false
+            return true
         }
+        failureCount++
+        if (failureCount >= 3) {
+            onDecoderFailed("MediaCodec init failed")
+        }
+        return false
     }
 
     fun submitFrame(data: ByteArray, isKeyframe: Boolean, encMs: Int) {
@@ -124,7 +181,13 @@ class H264MediaCodecDecoder(
 
             val dec = codec ?: return
             try {
-                val inputIndex = dec.dequeueInputBuffer(8_000L)
+                // Drain finished output frames BEFORE dequeuing input so budget decoders never stall
+                drainUnlocked(dec)
+
+                var inputIndex = dec.dequeueInputBuffer(0L)
+                if (inputIndex < 0) {
+                    inputIndex = dec.dequeueInputBuffer(2_000L)
+                }
                 if (inputIndex >= 0) {
                     val buf = dec.getInputBuffer(inputIndex)
                     if (buf != null) {
@@ -134,7 +197,7 @@ class H264MediaCodecDecoder(
                             val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                             val ptsUs = System.nanoTime() / 1_000L
                             dec.queueInputBuffer(inputIndex, 0, data.size, ptsUs, flags)
-                            if (pendingMeta.size > 8) pendingMeta.pollFirst()
+                            if (pendingMeta.size > 6) pendingMeta.pollFirst()
                             pendingMeta.addLast(System.nanoTime() to encMs)
                         } else {
                             dec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
@@ -144,7 +207,6 @@ class H264MediaCodecDecoder(
                     }
                 } else {
                     // Input queue saturated — drop & request fresh IDR instead of building latency
-                    drainUnlocked(dec)
                     if (!isKeyframe) {
                         awaitingKeyframe = true
                         onRequestIdr()
@@ -168,18 +230,17 @@ class H264MediaCodecDecoder(
 
     private fun drainUnlocked(dec: MediaCodec) {
         var safety = 0
-        while (safety++ < 6) {
+        var lastReadyIndex = -1
+        while (safety++ < 8) {
             val outIndex = dec.dequeueOutputBuffer(bufferInfo, 0L)
             when {
                 outIndex >= 0 -> {
-                    val meta = pendingMeta.pollFirst()
-                    val decodeMs = if (meta != null) {
-                        ((System.nanoTime() - meta.first) / 1_000_000L).toInt().coerceIn(1, 500)
-                    } else 1
-                    val encMs = meta?.second ?: 0
-                    dec.releaseOutputBuffer(outIndex, true)
-                    hasRenderedFrame = true
-                    onFrameRendered(decodeMs, encMs, configuredWidth, configuredHeight)
+                    // If multiple frames are queued on a budget decoder, skip stale ones and render only the latest
+                    if (lastReadyIndex >= 0) {
+                        dec.releaseOutputBuffer(lastReadyIndex, false)
+                        pendingMeta.pollFirst()
+                    }
+                    lastReadyIndex = outIndex
                 }
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val fmt = dec.outputFormat
@@ -192,6 +253,16 @@ class H264MediaCodecDecoder(
                 }
                 else -> break
             }
+        }
+        if (lastReadyIndex >= 0) {
+            val meta = pendingMeta.pollFirst()
+            val decodeMs = if (meta != null) {
+                ((System.nanoTime() - meta.first) / 1_000_000L).toInt().coerceIn(1, 500)
+            } else 1
+            val encMs = meta?.second ?: 0
+            dec.releaseOutputBuffer(lastReadyIndex, true)
+            hasRenderedFrame = true
+            onFrameRendered(decodeMs, encMs, configuredWidth, configuredHeight)
         }
     }
 

@@ -24,7 +24,11 @@ data class DiscoveredHost(
     val ipAddress: String,
     val port: Int,
     val protocol: RemoteProtocol,
-    val latencyMs: Int
+    val latencyMs: Int,
+    val name: String = "",
+    val hostId: String = "",
+    val macAddress: String = "",
+    val tailscaleIp: String = ""
 )
 
 object NetworkValidators {
@@ -55,41 +59,45 @@ object NetworkValidators {
     )
 
     private val tunnelDomains = listOf(".trycloudflare.com", ".ngrok-free.app", ".ngrok.io", ".loca.lt", ".serveo.net")
+    private val ipv4Regex = Regex("^(\\d{1,3}\\.){3}\\d{1,3}$")
+    private val schemePrefixRegex = Regex("^(?i)(ws|wss|http|https)://")
+
+    fun isIpv4(host: String): Boolean = ipv4Regex.matches(host.trim())
 
     /**
      * Parses LAN IP, IP:PORT, ws://, wss://, https://, and Cloudflare Tunnel URLs.
      */
     fun parseEndpoint(rawInput: String, fallbackPort: Int? = null, fallbackTls: Boolean = false): ParsedEndpoint {
-        val lower = rawInput.trim().lowercase()
+        val trimmed = rawInput.trim()
+        val lower = trimmed.lowercase()
         val explicitTls = lower.startsWith("wss://") || lower.startsWith("https://")
         val explicitPlain = lower.startsWith("ws://") || lower.startsWith("http://")
 
-        var s = rawInput.trim()
-            .removePrefix("ws://")
-            .removePrefix("wss://")
-            .removePrefix("http://")
-            .removePrefix("https://")
+        var s = trimmed.replaceFirst(schemePrefixRegex, "")
         s = s.substringBefore("/").substringBefore("?").trim()
 
+        val hasExplicitPort = s.contains(":") && s.count { it == ':' } == 1
         var hostPart = s
         var portPart: Int? = fallbackPort
-        if (s.contains(":") && s.count { it == ':' } == 1) {
+        if (hasExplicitPort) {
             hostPart = s.substringBefore(":").trim()
             portPart = s.substringAfter(":").filter(Char::isDigit).toIntOrNull()
                 ?.takeIf { it in 1..65535 } ?: fallbackPort
         }
 
         val isTunnelDomain = tunnelDomains.any { hostPart.lowercase().endsWith(it) }
+        val isPlainIp = isIpv4(hostPart)
         val useTls = when {
             explicitTls -> true
             explicitPlain -> false
             isTunnelDomain -> true
+            isPlainIp -> false
             else -> fallbackTls
         }
-        val finalPort = if (useTls && !s.contains(":") && (fallbackPort == null || fallbackPort == 8765 || fallbackPort == 5900)) {
-            443
-        } else {
-            portPart
+        val finalPort = when {
+            useTls && !hasExplicitPort && (fallbackPort == null || fallbackPort == 8765 || fallbackPort == 5900) -> 443
+            !useTls && !hasExplicitPort && fallbackPort == 443 -> RemoteProtocol.PULSEDECK_WS.defaultPort
+            else -> portPart
         }
         return ParsedEndpoint(hostPart, finalPort, useTls)
     }
@@ -221,7 +229,16 @@ class NetworkTools(private val context: Context) {
                             val ip = pkt.address.hostAddress ?: continue
                             val port = json.optInt("port", RemoteProtocol.PULSEDECK_WS.defaultPort)
                             val rtt = ((System.nanoTime() - sentAt) / 1_000_000L).toInt().coerceAtLeast(1)
-                            val host = DiscoveredHost(ip, port, RemoteProtocol.PULSEDECK_WS, rtt)
+                            val host = DiscoveredHost(
+                                ipAddress = ip,
+                                port = port,
+                                protocol = RemoteProtocol.PULSEDECK_WS,
+                                latencyMs = rtt,
+                                name = json.optString("name", ""),
+                                hostId = json.optString("host_id", ""),
+                                macAddress = json.optString("mac", ""),
+                                tailscaleIp = json.optString("tailscale_ip", "")
+                            )
                             if (found.none { it.ipAddress == ip && it.port == port }) {
                                 found.add(host)
                                 onHostFound(host)
@@ -276,4 +293,66 @@ class NetworkTools(private val context: Context) {
         }
         found.sortedBy { it.latencyMs }
     }
+
+    /**
+     * Fast UDP 8766 broadcast lookup to locate a previously saved PC even after DHCP changed its IP.
+     */
+    suspend fun findHostByIdentity(hostId: String, macAddress: String, timeoutMs: Long = 1200L): DiscoveredHost? =
+        withContext(Dispatchers.IO) {
+            val cleanId = hostId.trim()
+            val cleanMac = macAddress.trim().lowercase().replace("-", ":")
+            if (cleanId.isEmpty() && cleanMac.isEmpty()) return@withContext null
+            runCatching {
+                DatagramSocket().use { sock ->
+                    sock.broadcast = true
+                    sock.soTimeout = 350
+                    val payload = "PULSEDECK_DISCOVER".toByteArray(Charsets.UTF_8)
+                    val bcastList = listOfNotNull(
+                        detectSubnetBroadcast(),
+                        "255.255.255.255"
+                    ).distinct()
+                    val sentAt = System.nanoTime()
+                    for (bcast in bcastList) {
+                        runCatching {
+                            sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(bcast), 8766))
+                        }
+                    }
+                    val buf = ByteArray(1024)
+                    val deadline = System.currentTimeMillis() + timeoutMs
+                    while (isActive && System.currentTimeMillis() < deadline) {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        try {
+                            sock.receive(pkt)
+                            val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                            val json = org.json.JSONObject(text)
+                            if (json.optString("app") != "PulseDeck") continue
+                            val replyId = json.optString("host_id", "").trim()
+                            val replyMac = json.optString("mac", "").trim().lowercase().replace("-", ":")
+                            val idMatch = cleanId.isNotEmpty() && replyId.equals(cleanId, ignoreCase = true)
+                            val macMatch = cleanMac.isNotEmpty() && replyMac == cleanMac
+                            if (idMatch || macMatch) {
+                                val ip = pkt.address.hostAddress ?: continue
+                                val port = json.optInt("port", RemoteProtocol.PULSEDECK_WS.defaultPort)
+                                val rtt = ((System.nanoTime() - sentAt) / 1_000_000L).toInt().coerceAtLeast(1)
+                                return@withContext DiscoveredHost(
+                                    ipAddress = ip,
+                                    port = port,
+                                    protocol = RemoteProtocol.PULSEDECK_WS,
+                                    latencyMs = rtt,
+                                    name = json.optString("name", ""),
+                                    hostId = replyId,
+                                    macAddress = json.optString("mac", ""),
+                                    tailscaleIp = json.optString("tailscale_ip", "")
+                                )
+                            }
+                        } catch (_: java.net.SocketTimeoutException) {
+                            continue
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+                    null
+                }
+            }.getOrNull()
+        }
 }

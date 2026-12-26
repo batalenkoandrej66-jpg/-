@@ -217,6 +217,25 @@ class RemoteSessionViewModel(
                     )
                 }
             }
+            is RemoteSessionEvent.HostIdentity -> {
+                val activeProfile = _uiState.value.profile
+                if (activeProfile != null && activeProfile.id != 0L) {
+                    val updated = activeProfile.copy(
+                        hostId = ev.hostId.ifBlank { activeProfile.hostId },
+                        macAddress = ev.macAddress.ifBlank { activeProfile.macAddress },
+                        tailscaleIp = ev.tailscaleIp.ifBlank { activeProfile.tailscaleIp }
+                    )
+                    _uiState.update { it.copy(profile = updated) }
+                    viewModelScope.launch {
+                        repository.updateHostIdentity(
+                            id = activeProfile.id,
+                            hostId = ev.hostId,
+                            macAddress = ev.macAddress,
+                            tailscaleIp = ev.tailscaleIp
+                        )
+                    }
+                }
+            }
             is RemoteSessionEvent.StreamInfo -> {
                 val cLabel = when {
                     ev.codec.equals("h264", true) && ev.encoder.equals("nvenc", true) -> "H264 NVENC"
@@ -465,6 +484,43 @@ class RemoteSessionViewModel(
     fun requestKeyframe() {
         activeClient?.sendInput(RemoteInputEvent.RequestIdr)
         _uiState.update { it.copy(noticeText = "Запрошен ключевой кадр (IDR)") }
+    }
+
+    fun applyGameModePreset() {
+        _uiState.update {
+            it.copy(
+                targetFps = 120,
+                quality = StreamQuality.PERFORMANCE_1080P,
+                customWidth = StreamQuality.PERFORMANCE_1080P.maxWidth,
+                customQuality = StreamQuality.PERFORMANCE_1080P.jpegQuality,
+                codecMode = VideoCodecMode.AUTO_H264,
+                transportMode = TransportMode.AUTO_UDP,
+                bitrateMbps = 22,
+                trueColor = false,
+                mouseMode = MouseMode.RELATIVE,
+                noticeText = "Игровой режим: 120 FPS • H.264 UDP • 22 Мбит/с • FPS-мышь"
+            )
+        }
+        pushStreamConfig()
+        activeClient?.sendInput(RemoteInputEvent.RequestIdr)
+    }
+
+    fun applyBudgetModePreset() {
+        _uiState.update {
+            it.copy(
+                targetFps = 60,
+                quality = StreamQuality.ECONOMY_540P,
+                customWidth = StreamQuality.ECONOMY_540P.maxWidth,
+                customQuality = StreamQuality.ECONOMY_540P.jpegQuality,
+                codecMode = VideoCodecMode.AUTO_H264,
+                transportMode = TransportMode.AUTO_UDP,
+                bitrateMbps = 6,
+                trueColor = false,
+                noticeText = "Бюджет-режим: 60 FPS • 540p • H.264 • 6 Мбит/с"
+            )
+        }
+        pushStreamConfig()
+        activeClient?.sendInput(RemoteInputEvent.RequestIdr)
     }
 
     private fun pushStreamConfig() {

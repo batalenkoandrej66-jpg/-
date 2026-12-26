@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
-import android.graphics.SurfaceTexture
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
 import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -74,8 +77,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -134,6 +139,8 @@ fun RemoteStreamScreen(
     onTransportModeChange: (TransportMode) -> Unit,
     onBitrateChange: (Int) -> Unit,
     onRequestIdr: () -> Unit,
+    onApplyGameMode: () -> Unit,
+    onApplyBudgetMode: () -> Unit,
     onAdaptiveAntiOcclusionChange: (Boolean) -> Unit,
     onSwitchMonitor: (Int) -> Unit,
     onSetResolution: (Int, Int) -> Unit,
@@ -310,19 +317,12 @@ fun RemoteStreamScreen(
                                 onAttachSurface = onAttachVideoSurface
                             )
                         } else if (s.frame != null) {
-                            Image(
-                                bitmap = s.frame.asImageBitmap(),
-                                contentDescription = stringResource(R.string.cd_remote_frame),
+                            JpegFrameView(
+                                bitmap = s.frame,
                                 contentScale = contentScale,
-                                filterQuality = FilterQuality.Low,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer(
-                                        scaleX = state.zoomScale,
-                                        scaleY = state.zoomScale,
-                                        translationX = state.panX,
-                                        translationY = state.panY
-                                    )
+                                zoomScale = state.zoomScale,
+                                panX = state.panX,
+                                panY = state.panY
                             )
                         } else {
                             Box(
@@ -629,6 +629,8 @@ fun RemoteStreamScreen(
                         onTransportModeChange = onTransportModeChange,
                         onBitrateChange = onBitrateChange,
                         onRequestIdr = onRequestIdr,
+                        onApplyGameMode = onApplyGameMode,
+                        onApplyBudgetMode = onApplyBudgetMode,
                         onSwitchMonitor = onSwitchMonitor,
                         onSetResolution = onSetResolution,
                         onRestoreResolution = onRestoreResolution,
@@ -785,6 +787,31 @@ fun RemoteStreamScreen(
 }
 
 @Composable
+private fun JpegFrameView(
+    bitmap: Bitmap,
+    contentScale: ContentScale,
+    zoomScale: Float,
+    panX: Float,
+    panY: Float
+) {
+    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+    Image(
+        bitmap = imageBitmap,
+        contentDescription = stringResource(R.string.cd_remote_frame),
+        contentScale = contentScale,
+        filterQuality = FilterQuality.Low,
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer(
+                scaleX = zoomScale,
+                scaleY = zoomScale,
+                translationX = panX,
+                translationY = panY
+            )
+    )
+}
+
+@Composable
 private fun H264TextureSurface(
     remoteWidth: Int,
     remoteHeight: Int,
@@ -794,73 +821,68 @@ private fun H264TextureSurface(
     panY: Float,
     onAttachSurface: (Surface?) -> Unit
 ) {
-    var activeSurface by remember { mutableStateOf<Surface?>(null) }
-
     DisposableEffect(Unit) {
         onDispose {
             onAttachSurface(null)
-            activeSurface?.release()
-            activeSurface = null
         }
     }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer(
-                scaleX = zoomScale,
-                scaleY = zoomScale,
-                translationX = panX,
-                translationY = panY
-            ),
+            .clipToBounds(),
         contentAlignment = Alignment.Center
     ) {
         val aspect = (remoteWidth.toFloat() / remoteHeight.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 4f)
         val boxW = maxWidth
         val boxH = maxHeight
         val boxAspect = if (boxH.value > 0f) boxW.value / boxH.value else aspect
+        val safeZoom = zoomScale.coerceIn(1f, 4f)
         val viewMod = when (scaleMode) {
             ScaleMode.FIT -> {
                 if (boxAspect > aspect) {
-                    Modifier.height(boxH).width(boxH * aspect)
+                    Modifier.height(boxH * safeZoom).width(boxH * aspect * safeZoom)
                 } else {
-                    Modifier.width(boxW).height(boxW / aspect)
+                    Modifier.width(boxW * safeZoom).height((boxW / aspect) * safeZoom)
                 }
             }
             ScaleMode.FILL -> {
                 if (boxAspect > aspect) {
-                    Modifier.width(boxW).height(boxW / aspect)
+                    Modifier.width(boxW * safeZoom).height((boxW / aspect) * safeZoom)
                 } else {
-                    Modifier.height(boxH).width(boxH * aspect)
+                    Modifier.height(boxH * safeZoom).width(boxH * aspect * safeZoom)
                 }
             }
             ScaleMode.ORIGINAL -> Modifier.fillMaxSize()
-        }
+        }.offset { IntOffset(panX.roundToInt(), panY.roundToInt()) }
 
+        // Zero-copy SurfaceView renders directly through Hardware Composer (major FPS win on budget GPUs)
         AndroidView(
             modifier = viewMod.testTag("h264_video_surface"),
             factory = { ctx ->
-                TextureView(ctx).apply {
-                    isOpaque = true
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                            activeSurface?.release()
-                            val s = Surface(st)
-                            activeSurface = s
-                            onAttachSurface(s)
+                SurfaceView(ctx).apply {
+                    holder.setFormat(PixelFormat.OPAQUE)
+                    setZOrderOnTop(false)
+                    setZOrderMediaOverlay(false)
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {
+                            val s = holder.surface
+                            if (s != null && s.isValid) {
+                                onAttachSurface(s)
+                            }
                         }
 
-                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            val s = holder.surface
+                            if (s != null && s.isValid) {
+                                onAttachSurface(s)
+                            }
+                        }
 
-                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
                             onAttachSurface(null)
-                            activeSurface?.release()
-                            activeSurface = null
-                            return true
                         }
-
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                    }
+                    })
                 }
             }
         )

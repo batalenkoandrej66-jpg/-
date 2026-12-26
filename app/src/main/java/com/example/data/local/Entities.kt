@@ -28,6 +28,7 @@ enum class StreamQuality(
     HIGH_2K("Высокое 2K", "2K", 80, 2560),
     BALANCED_1080P_HQ("Баланс", "1600p", 72, 1600),
     PERFORMANCE_1080P("Скорость", "1280p", 58, 1280),
+    ECONOMY_540P("Бюджет", "540p", 46, 854),
     CUSTOM("Своё", "Custom", 72, 1600)
 }
 
@@ -57,7 +58,10 @@ data class PcProfileEntity(
     val presetId: Long = 1L,
     val lastConnectedAt: Long = 0L,
     val lastLatencyMs: Int = -1,
-    val useTls: Boolean = false
+    val useTls: Boolean = false,
+    val hostId: String = "",
+    val tailscaleIp: String = "",
+    val autoWake: Boolean = true
 ) {
     val protocolEnum: RemoteProtocol
         get() = runCatching { RemoteProtocol.valueOf(protocol) }.getOrDefault(RemoteProtocol.PULSEDECK_WS)

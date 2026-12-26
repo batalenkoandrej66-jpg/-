@@ -413,3 +413,154 @@ class WasapiAudioStreamer:
             except Exception:
                 pass
             self._on_status(False, "Звук выключен")
+
+
+# ---------------------------------------------------------------------------
+# Постоянный профиль хоста (как в StarDesk): UUID, автозапуск, MAC, Tailscale
+# ---------------------------------------------------------------------------
+import json as _json
+import uuid as _uuid
+
+
+def get_config_path() -> str:
+    cfg_dir = os.path.join(os.path.expanduser("~"), ".pulsedeck")
+    os.makedirs(cfg_dir, exist_ok=True)
+    return os.path.join(cfg_dir, "host_config.json")
+
+
+def load_host_config() -> dict:
+    path = get_config_path()
+    data: dict = {}
+    try:
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = _json.load(fh)
+                if isinstance(loaded, dict):
+                    data = loaded
+    except Exception:
+        data = {}
+    if not data.get("host_id"):
+        data["host_id"] = str(_uuid.uuid4())
+        save_host_config(data)
+    data.setdefault("port", 8765)
+    data.setdefault("password", "")
+    data.setdefault("fps", 120)
+    data.setdefault("quality", "Авто (адаптивное качество)")
+    data.setdefault("monitor_idx", 1)
+    data.setdefault("auto_serve", True)
+    return data
+
+
+def save_host_config(data: dict) -> bool:
+    path = get_config_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            _json.dump(data, fh, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def get_host_id() -> str:
+    return str(load_host_config().get("host_id", ""))
+
+
+def get_primary_mac_address() -> str:
+    """Возвращает реальный MAC-адрес основного сетевого адаптера ПК для Wake-on-LAN."""
+    if _IS_WIN:
+        try:
+            out = subprocess.check_output(
+                ["getmac", "/fo", "csv", "/nh"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                errors="ignore",
+                creationflags=0x08000000,
+            )
+            for line in out.splitlines():
+                m = re.search(r"([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})", line)
+                if m:
+                    mac = m.group(1).replace("-", ":").upper()
+                    if mac != "00:00:00:00:00:00":
+                        return mac
+        except Exception:
+            pass
+    try:
+        node = _uuid.getnode()
+        if (node >> 40) & 0x01 == 0:  # not multicast/random fallback
+            return ":".join(f"{(node >> shift) & 0xFF:02X}" for shift in range(40, -1, -8))
+    except Exception:
+        pass
+    return ""
+
+
+def detect_tailscale_ip(ip_entries: list[tuple[str, str]]) -> str:
+    for ip, adapter in ip_entries:
+        low = adapter.lower()
+        if ip.startswith("100.") and ("tailscale" in low or _ip_in_cgnat(ip)):
+            return ip
+    return ""
+
+
+def _ip_in_cgnat(ip: str) -> bool:
+    try:
+        parts = [int(p) for p in ip.split(".")]
+        return len(parts) == 4 and parts[0] == 100 and 64 <= parts[1] <= 127
+    except Exception:
+        return False
+
+
+_AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_AUTOSTART_VALUE_NAME = "PulseDeckHost"
+
+
+def _autostart_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --autostart'
+    script = os.path.abspath(os.path.join(os.path.dirname(__file__), "pulsedeck_host_app.py"))
+    return f'"{sys.executable}" "{script}" --autostart'
+
+
+def get_windows_autostart() -> bool:
+    if not _IS_WIN:
+        return False
+    try:
+        import winreg  # type: ignore
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_REG_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, _AUTOSTART_VALUE_NAME)
+            return bool(val)
+    except Exception:
+        return False
+
+
+def set_windows_autostart(enabled: bool) -> tuple[bool, str]:
+    if not _IS_WIN:
+        return False, "Автозапуск с системой поддерживается только на Windows."
+    try:
+        import winreg  # type: ignore
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, _AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, _autostart_command())
+                return True, "Автозапуск с Windows включён — ПК всегда будет доступен после перезагрузки."
+            try:
+                winreg.DeleteValue(key, _AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+            return True, "Автозапуск с Windows отключён."
+    except Exception as exc:
+        return False, f"Не удалось обновить автозапуск: {exc}"
+
+
+def boost_process_priority() -> bool:
+    """Повышает приоритет процесса на Windows, чтобы CS2/BeamNG не отбирали время у захвата видео."""
+    if not _IS_WIN:
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        # ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000 (плавный стрим без голодания самой игры)
+        return bool(k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00008000))
+    except Exception:
+        return False
+

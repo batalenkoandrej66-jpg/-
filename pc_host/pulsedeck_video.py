@@ -45,6 +45,7 @@ WS_H264_HEADER = struct.Struct("<BIIBB")  # type, frame_id, send_ts_ms, flags, r
 UDP_MAGIC = b"PDV1"
 UDP_HELLO_MAGIC = b"PDV1_HELLO"
 UDP_HELLO_ACK = b"PDV1_ACK"
+UDP_INPUT_MAGIC = b"PDI1"  # magic(4) + token(4 LE) + utf8 JSON command
 # Layout: magic(4s), token(I), frame_id(I), chunk_idx(H), chunk_count(H), send_ts_ms(I), flags(B), enc_ms(B) = 22 bytes
 UDP_HEADER = struct.Struct("<4sIIHHIBB")
 UDP_FLAG_KEYFRAME = 0x01
@@ -140,6 +141,8 @@ class LowLatencyH264Encoder:
         self.encoder_name = ""
         self._force_idr_next = True
         self._last_sps_pps: Optional[bytes] = None
+        self._resize_buf = None
+        self._i420_buf = None
         self._lock = threading.Lock()
         self._open_best_encoder()
 
@@ -170,7 +173,31 @@ class LowLatencyH264Encoder:
         br_str = f"{self.bitrate_mbps}M"
         buf_str = f"{max(2, self.bitrate_mbps // 2)}M"
 
-        # 1. NVIDIA NVENC (modern preset p1 + tune ull)
+        # 1. NVIDIA NVENC (modern preset p1 + tune ull + parallel slices for CS2 / BeamNG)
+        if self._try_open(
+            "h264_nvenc",
+            {
+                "preset": "p1",
+                "tune": "ull",
+                "zerolatency": "1",
+                "rc": "cbr",
+                "bf": "0",
+                "delay": "0",
+                "slices": "4",
+                "g": gop,
+                "forced-idr": "1",
+                "repeat-headers": "1",
+                "no-scenecut": "1",
+                "spatial-aq": "0",
+                "temporal-aq": "0",
+                "maxrate": br_str,
+                "bufsize": buf_str,
+            },
+            "nvenc",
+        ):
+            return
+
+        # 1b. NVIDIA NVENC (p1 without slices if driver rejects slices option)
         if self._try_open(
             "h264_nvenc",
             {
@@ -218,6 +245,10 @@ class LowLatencyH264Encoder:
                 "preset": "ultrafast",
                 "tune": "zerolatency",
                 "profile": "baseline",
+                "coder": "0",
+                "aq-mode": "0",
+                "weightp": "0",
+                "deblock": "-1:-1",
                 "bf": "0",
                 "rc-lookahead": "0",
                 "sync-lookahead": "0",
@@ -254,6 +285,8 @@ class LowLatencyH264Encoder:
             self.height = nh
             self.fps = nf
             self.bitrate_mbps = nb
+            self._resize_buf = None
+            self._i420_buf = None
             self._close_unlocked()
             self._open_best_encoder()
             self._force_idr_next = True
@@ -268,12 +301,18 @@ class LowLatencyH264Encoder:
             h, w = arr.shape[:2]
             if w != self.width or h != self.height:
                 if _HAS_CV2:
-                    arr = _cv2.resize(arr, (self.width, self.height), interpolation=_cv2.INTER_LINEAR)
+                    if self._resize_buf is None or self._resize_buf.shape[:2] != (self.height, self.width):
+                        self._resize_buf = _np.empty((self.height, self.width, 3), dtype=_np.uint8)
+                    _cv2.resize(arr, (self.width, self.height), dst=self._resize_buf, interpolation=_cv2.INTER_LINEAR)
+                    arr = self._resize_buf
                 else:
                     return None
             if _HAS_CV2:
-                i420 = _cv2.cvtColor(arr, _cv2.COLOR_BGR2YUV_I420)
-                frame = _av.VideoFrame.from_ndarray(i420, format="yuv420p")
+                i420_h = (self.height * 3) // 2
+                if self._i420_buf is None or self._i420_buf.shape != (i420_h, self.width):
+                    self._i420_buf = _np.empty((i420_h, self.width), dtype=_np.uint8)
+                _cv2.cvtColor(arr, _cv2.COLOR_BGR2YUV_I420, dst=self._i420_buf)
+                frame = _av.VideoFrame.from_ndarray(self._i420_buf, format="yuv420p")
             else:
                 frame = _av.VideoFrame.from_ndarray(_np.ascontiguousarray(arr), format="bgr24").reformat(format="yuv420p")
 
@@ -328,10 +367,11 @@ class UdpVideoSender:
     punches straight back to the phone without router config over LAN or Tailscale.
     """
 
-    def __init__(self, port: int, on_client_ready=None):
+    def __init__(self, port: int, on_client_ready=None, on_input=None):
         self.port = int(port)
         self.token = secrets.randbits(32) or 1
         self._on_client_ready = on_client_ready
+        self._on_input = on_input
         self._sock: Optional[socket.socket] = None
         self._target_addr: Optional[tuple[str, int]] = None
         self._stop = threading.Event()
@@ -349,7 +389,7 @@ class UdpVideoSender:
             except Exception:
                 pass
             try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128 * 1024)
             except Exception:
                 pass
             sock.bind(("0.0.0.0", self.port))
@@ -364,23 +404,36 @@ class UdpVideoSender:
             return False
 
     def _recv_loop(self):
-        expected = UDP_HELLO_MAGIC + struct.pack("<I", self.token)
+        import json as _json
+
+        tok_bytes = struct.pack("<I", self.token)
+        expected_hello = UDP_HELLO_MAGIC + tok_bytes
+        expected_input = UDP_INPUT_MAGIC + tok_bytes
         while not self._stop.is_set() and self._sock is not None:
             try:
-                data, addr = self._sock.recvfrom(256)
+                data, addr = self._sock.recvfrom(2048)
             except socket.timeout:
                 continue
             except OSError:
                 break
             except Exception:
                 continue
-            if data.startswith(expected):
+            if data.startswith(expected_input):
+                if self._on_input is not None and len(data) > 8:
+                    try:
+                        msg = _json.loads(data[8:].decode("utf-8"))
+                        if isinstance(msg, dict):
+                            self._on_input(msg)
+                    except Exception:
+                        pass
+                continue
+            if data.startswith(expected_hello):
                 first = self._target_addr != addr
                 self._target_addr = addr
                 self._last_hello_ts = time.monotonic()
                 self.active = True
                 try:
-                    self._sock.sendto(UDP_HELLO_ACK + struct.pack("<I", self.token), addr)
+                    self._sock.sendto(UDP_HELLO_ACK + tok_bytes, addr)
                 except Exception:
                     pass
                 if first and self._on_client_ready is not None:

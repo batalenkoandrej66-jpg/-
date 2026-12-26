@@ -17,7 +17,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -27,11 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Computer
-import androidx.compose.material.icons.outlined.Gamepad
-import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Gamepad
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -52,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -69,8 +65,6 @@ import com.example.di.AppContainer
 import com.example.ui.components.AddEditPcDialog
 import com.example.ui.components.ConsoleBackdrop
 import com.example.ui.components.LanScannerDialog
-import com.example.ui.screens.ControlsScreen
-import com.example.ui.screens.HostSetupScreen
 import com.example.ui.screens.PcHubScreen
 import com.example.ui.screens.RemoteStreamScreen
 import com.example.ui.theme.PulseDeckTheme
@@ -88,9 +82,7 @@ enum class HubTab(
     val unselectedIcon: ImageVector,
     val tag: String
 ) {
-    PCS(R.string.nav_pcs, Icons.Rounded.Computer, Icons.Outlined.Computer, "nav_pcs"),
-    CONTROLS(R.string.nav_controls, Icons.Rounded.Gamepad, Icons.Outlined.Gamepad, "nav_controls"),
-    SETUP(R.string.nav_setup, Icons.Rounded.Terminal, Icons.Outlined.Terminal, "nav_setup")
+    PCS(R.string.nav_pcs, Icons.Rounded.Computer, Icons.Outlined.Computer, "nav_pcs")
 }
 
 class MainActivity : ComponentActivity() {
@@ -196,7 +188,6 @@ private fun PulseDeckApp(
     val controlsState by controlsViewModel.uiState.collectAsStateWithLifecycle()
     val sessionState by sessionViewModel.uiState.collectAsStateWithLifecycle()
 
-    var currentTab by remember { mutableStateOf(HubTab.PCS) }
     var editingProfile by remember { mutableStateOf<PcProfileEntity?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showLanScanner by remember { mutableStateOf(false) }
@@ -300,6 +291,8 @@ private fun PulseDeckApp(
             onTransportModeChange = sessionViewModel::updateTransportMode,
             onBitrateChange = sessionViewModel::updateBitrateMbps,
             onRequestIdr = sessionViewModel::requestKeyframe,
+            onApplyGameMode = sessionViewModel::applyGameModePreset,
+            onApplyBudgetMode = sessionViewModel::applyBudgetModePreset,
             onAdaptiveAntiOcclusionChange = sessionViewModel::toggleAdaptiveAntiOcclusion,
             onSwitchMonitor = sessionViewModel::switchMonitor,
             onSetResolution = sessionViewModel::setResolution,
@@ -377,13 +370,12 @@ private fun PulseDeckApp(
                                 tonalElevation = 0.dp
                             ) {
                                 HubTab.entries.forEach { tab ->
-                                    val selected = currentTab == tab
                                     NavigationBarItem(
-                                        selected = selected,
-                                        onClick = { currentTab = tab },
+                                        selected = true,
+                                        onClick = {},
                                         icon = {
                                             Icon(
-                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                imageVector = tab.selectedIcon,
                                                 contentDescription = stringResource(tab.labelRes)
                                             )
                                         },
@@ -412,13 +404,12 @@ private fun PulseDeckApp(
                                 containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
                             ) {
                                 HubTab.entries.forEach { tab ->
-                                    val selected = currentTab == tab
                                     NavigationRailItem(
-                                        selected = selected,
-                                        onClick = { currentTab = tab },
+                                        selected = true,
+                                        onClick = {},
                                         icon = {
                                             Icon(
-                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                imageVector = tab.selectedIcon,
                                                 contentDescription = stringResource(tab.labelRes)
                                             )
                                         },
@@ -437,51 +428,39 @@ private fun PulseDeckApp(
                         }
 
                         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                            Crossfade(targetState = currentTab, label = "tab_fade") { tab ->
-                                when (tab) {
-                                    HubTab.PCS -> PcHubScreen(
-                                        state = hubState,
-                                        isExpanded = useRail,
-                                        onAddClick = {
-                                            editingProfile = null
-                                            showAddDialog = true
-                                        },
-                                        onScanClick = {
-                                            hubViewModel.refreshLocalIp()
-                                            showLanScanner = true
-                                        },
-                                        onOpenSetupGuide = { currentTab = HubTab.SETUP },
-                                        onConnect = { profile ->
-                                            sessionViewModel.startSession(profile)
-                                            inStream = true
-                                        },
-                                        onPing = hubViewModel::pingProfile,
-                                        onPingAll = hubViewModel::pingAllProfiles,
-                                        onWakeOnLan = hubViewModel::sendWakeOnLan,
-                                        onEdit = { profile ->
-                                            editingProfile = profile
-                                            showAddDialog = true
-                                        },
-                                        onDelete = hubViewModel::deleteProfile,
-                                        onClearHistory = hubViewModel::clearSessionHistory
-                                    )
-
-                                    HubTab.CONTROLS -> ControlsScreen(
-                                        state = controlsState,
-                                        onSelectPreset = controlsViewModel::selectPreset,
-                                        onUpdatePreset = controlsViewModel::updatePreset,
-                                        onCreatePreset = controlsViewModel::createPreset,
-                                        onDeletePreset = controlsViewModel::deletePreset
-                                    )
-
-                                    HubTab.SETUP -> HostSetupScreen(
-                                        localDeviceIp = hubState.localDeviceIp,
-                                        onCopied = { msg ->
-                                            scope.launch { snackbarHostState.showSnackbar(msg) }
-                                        }
-                                    )
-                                }
-                            }
+                            PcHubScreen(
+                                state = hubState,
+                                isExpanded = useRail,
+                                onAddClick = {
+                                    editingProfile = null
+                                    showAddDialog = true
+                                },
+                                onScanClick = {
+                                    hubViewModel.refreshLocalIp()
+                                    showLanScanner = true
+                                },
+                                onConnect = { profile ->
+                                    hubViewModel.connectWithAutoResolve(profile) { resolved ->
+                                        sessionViewModel.startSession(resolved)
+                                        inStream = true
+                                    }
+                                },
+                                onPing = hubViewModel::pingProfile,
+                                onPingAll = hubViewModel::pingAllProfiles,
+                                onWakeOnLan = hubViewModel::sendWakeOnLan,
+                                onWakeAndConnect = { profile ->
+                                    hubViewModel.wakeAndConnect(profile) { resolved ->
+                                        sessionViewModel.startSession(resolved)
+                                        inStream = true
+                                    }
+                                },
+                                onEdit = { profile ->
+                                    editingProfile = profile
+                                    showAddDialog = true
+                                },
+                                onDelete = hubViewModel::deleteProfile,
+                                onClearHistory = hubViewModel::clearSessionHistory
+                            )
                         }
                     }
                 }

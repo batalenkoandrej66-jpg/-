@@ -147,6 +147,9 @@ if _IS_WIN:
 
 _HELD_KEYS: set[str] = set()
 _HELD_MOUSE: set[str] = set()
+_REL_ACC_LOCK = threading.Lock()
+_REL_ACC_X = 0.0
+_REL_ACC_Y = 0.0
 _MOUSE_EVENTF_MOVE = 0x0001
 _MOUSE_EVENTF_LEFTDOWN = 0x0002
 _MOUSE_EVENTF_LEFTUP = 0x0004
@@ -155,8 +158,76 @@ _MOUSE_EVENTF_RIGHTUP = 0x0010
 _MOUSE_EVENTF_MIDDLEDOWN = 0x0020
 _MOUSE_EVENTF_MIDDLEUP = 0x0040
 _MOUSE_EVENTF_WHEEL = 0x0800
+_MOUSE_EVENTF_MOVE_NOCOALESCE = 0x2000
+_MOUSE_EVENTF_VIRTUALDESK = 0x4000
+_MOUSE_EVENTF_ABSOLUTE = 0x8000
 _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_SCANCODE = 0x0008
+_INPUT_MOUSE = 0
+_INPUT_KEYBOARD = 1
+
+_SEND_INPUT_READY = False
+_WIN_INPUT = None
+_WIN_MOUSEINPUT = None
+_WIN_KEYBDINPUT = None
+_WIN_INPUT_UNION = None
+_WIN_ULONG_PTR = None
+if _USER32 is not None:
+    try:
+        import ctypes as _ct
+        from ctypes import wintypes as _wt
+
+        _WIN_ULONG_PTR = _ct.c_uint64 if _ct.sizeof(_ct.c_void_p) == 8 else _ct.c_uint32
+
+        class _MOUSEINPUT(_ct.Structure):
+            _fields_ = [
+                ("dx", _wt.LONG),
+                ("dy", _wt.LONG),
+                ("mouseData", _wt.DWORD),
+                ("dwFlags", _wt.DWORD),
+                ("time", _wt.DWORD),
+                ("dwExtraInfo", _WIN_ULONG_PTR),
+            ]
+
+        class _KEYBDINPUT(_ct.Structure):
+            _fields_ = [
+                ("wVk", _wt.WORD),
+                ("wScan", _wt.WORD),
+                ("dwFlags", _wt.DWORD),
+                ("time", _wt.DWORD),
+                ("dwExtraInfo", _WIN_ULONG_PTR),
+            ]
+
+        class _HARDWAREINPUT(_ct.Structure):
+            _fields_ = [
+                ("uMsg", _wt.DWORD),
+                ("wParamL", _wt.WORD),
+                ("wParamH", _wt.WORD),
+            ]
+
+        class _INPUT_UNION(_ct.Union):
+            _fields_ = [
+                ("mi", _MOUSEINPUT),
+                ("ki", _KEYBDINPUT),
+                ("hi", _HARDWAREINPUT),
+            ]
+
+        class _INPUT(_ct.Structure):
+            _fields_ = [
+                ("type", _wt.DWORD),
+                ("union", _INPUT_UNION),
+            ]
+
+        _USER32.SendInput.argtypes = (_wt.UINT, _ct.POINTER(_INPUT), _ct.c_int)
+        _USER32.SendInput.restype = _wt.UINT
+        _WIN_MOUSEINPUT = _MOUSEINPUT
+        _WIN_KEYBDINPUT = _KEYBDINPUT
+        _WIN_INPUT_UNION = _INPUT_UNION
+        _WIN_INPUT = _INPUT
+        _SEND_INPUT_READY = True
+    except Exception:
+        _SEND_INPUT_READY = False
 
 _VK_MAP = {
     "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "shift": 0x10, "ctrl": 0x11,
@@ -293,6 +364,14 @@ def open_windows_firewall_port(port: int) -> tuple[bool, str]:
         import ctypes
         rule_name = f"PulseDeck PC Host {port}"
         video_udp_port = int(port) + 2
+        exe_rule = ""
+        if getattr(sys, "frozen", False):
+            exe_path = os.path.abspath(sys.executable)
+            exe_rule = (
+                f' & netsh advfirewall firewall delete rule name="PulseDeck Host App"'
+                f' & netsh advfirewall firewall add rule name="PulseDeck Host App"'
+                f' dir=in action=allow program="{exe_path}" profile=any'
+            )
         cmd = (
             f'netsh advfirewall firewall delete rule name="{rule_name}" & '
             f'netsh advfirewall firewall add rule name="{rule_name}" '
@@ -303,10 +382,11 @@ def open_windows_firewall_port(port: int) -> tuple[bool, str]:
             f'netsh advfirewall firewall delete rule name="PulseDeck Discovery" & '
             f'netsh advfirewall firewall add rule name="PulseDeck Discovery" '
             f'dir=in action=allow protocol=UDP localport=8766 profile=any'
+            f'{exe_rule}'
         )
         res = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmd}", None, 0)
         if res > 32:
-            return True, f"Запрошено разрешение на открытие TCP {port} и UDP {video_udp_port} в Брандмауэре Windows."
+            return True, f"Запрошено разрешение на открытие TCP {port}, UDP {video_udp_port}, UDP 8766 и PulseDeckHost.exe в Брандмауэре Windows."
         return False, "Не удалось запросить права администратора."
     except Exception as exc:
         return False, f"Ошибка настройки Брандмауэра: {exc}"
@@ -348,8 +428,70 @@ def _resolve_vk(key: str):
     return None, False
 
 
+def _send_mouse_input(dx: int, dy: int, data: int, flags: int) -> bool:
+    if not _SEND_INPUT_READY or _USER32 is None:
+        return False
+    try:
+        import ctypes as _ct
+
+        inp = _WIN_INPUT(
+            type=_INPUT_MOUSE,
+            union=_WIN_INPUT_UNION(
+                mi=_WIN_MOUSEINPUT(
+                    dx=int(dx),
+                    dy=int(dy),
+                    mouseData=int(data) & 0xFFFFFFFF,
+                    dwFlags=int(flags),
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        return _USER32.SendInput(1, _ct.byref(inp), _ct.sizeof(_WIN_INPUT)) == 1
+    except Exception:
+        return False
+
+
+def _send_key_input(vk: int, scan: int, flags: int) -> bool:
+    if not _SEND_INPUT_READY or _USER32 is None:
+        return False
+    try:
+        import ctypes as _ct
+
+        inp = _WIN_INPUT(
+            type=_INPUT_KEYBOARD,
+            union=_WIN_INPUT_UNION(
+                ki=_WIN_KEYBDINPUT(
+                    wVk=int(vk),
+                    wScan=int(scan),
+                    dwFlags=int(flags),
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        return _USER32.SendInput(1, _ct.byref(inp), _ct.sizeof(_WIN_INPUT)) == 1
+    except Exception:
+        return False
+
+
 def _native_mouse_move_abs(x: int, y: int):
     if _USER32 is not None:
+        if _SEND_INPUT_READY:
+            try:
+                vx = int(_USER32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+                vy = int(_USER32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+                vw = max(1, int(_USER32.GetSystemMetrics(78)) - 1)  # SM_CXVIRTUALSCREEN
+                vh = max(1, int(_USER32.GetSystemMetrics(79)) - 1)  # SM_CYVIRTUALSCREEN
+                nx = max(0, min(65535, int(round((int(x) - vx) * 65535.0 / vw))))
+                ny = max(0, min(65535, int(round((int(y) - vy) * 65535.0 / vh))))
+                if _send_mouse_input(
+                    nx, ny, 0,
+                    _MOUSE_EVENTF_MOVE | _MOUSE_EVENTF_ABSOLUTE | _MOUSE_EVENTF_VIRTUALDESK | _MOUSE_EVENTF_MOVE_NOCOALESCE,
+                ):
+                    return
+            except Exception:
+                pass
         _USER32.SetCursorPos(int(x), int(y))
     else:
         pyautogui.moveTo(int(x), int(y))
@@ -357,6 +499,8 @@ def _native_mouse_move_abs(x: int, y: int):
 
 def _native_mouse_move_rel(dx: int, dy: int):
     if _USER32 is not None:
+        if _send_mouse_input(dx, dy, 0, _MOUSE_EVENTF_MOVE | _MOUSE_EVENTF_MOVE_NOCOALESCE):
+            return
         _USER32.mouse_event(_MOUSE_EVENTF_MOVE, int(dx), int(dy), 0, 0)
     else:
         pyautogui.moveRel(int(dx), int(dy))
@@ -376,7 +520,8 @@ def _native_mouse_btn(btn: str, pressed: bool):
             flag = _MOUSE_EVENTF_RIGHTDOWN if pressed else _MOUSE_EVENTF_RIGHTUP
         else:
             flag = _MOUSE_EVENTF_MIDDLEDOWN if pressed else _MOUSE_EVENTF_MIDDLEUP
-        _USER32.mouse_event(flag, 0, 0, 0, 0)
+        if not _send_mouse_input(0, 0, 0, flag):
+            _USER32.mouse_event(flag, 0, 0, 0, 0)
     else:
         if pressed:
             pyautogui.mouseDown(button=btn)
@@ -386,7 +531,8 @@ def _native_mouse_btn(btn: str, pressed: bool):
 
 def _native_mouse_scroll(dy: int):
     if _USER32 is not None:
-        _USER32.mouse_event(_MOUSE_EVENTF_WHEEL, 0, 0, int(dy), 0)
+        if not _send_mouse_input(0, 0, int(dy), _MOUSE_EVENTF_WHEEL):
+            _USER32.mouse_event(_MOUSE_EVENTF_WHEEL, 0, 0, int(dy), 0)
     else:
         pyautogui.scroll(int(dy))
 
@@ -403,10 +549,13 @@ def _native_key_state(key: str, pressed: bool):
         vk, is_ext = _resolve_vk(k)
         if vk is not None:
             scan = _USER32.MapVirtualKeyW(vk, 0)
-            flags = _KEYEVENTF_EXTENDEDKEY if is_ext else 0
-            if not pressed:
-                flags |= _KEYEVENTF_KEYUP
-            _USER32.keybd_event(vk, scan, flags, 0)
+            ext_flag = _KEYEVENTF_EXTENDEDKEY if is_ext else 0
+            up_flag = 0 if pressed else _KEYEVENTF_KEYUP
+            if scan and _send_key_input(0, scan, _KEYEVENTF_SCANCODE | ext_flag | up_flag):
+                return
+            if _send_key_input(vk, scan, ext_flag | up_flag):
+                return
+            _USER32.keybd_event(vk, scan, ext_flag | up_flag, 0)
             return
     if pressed:
         pyautogui.keyDown(k)
@@ -477,8 +626,14 @@ def handle_input_event(msg: dict, mon_left: int, mon_top: int, mon_w: int, mon_h
         y = mon_top + int(round(ny * max(1, mon_h - 1)))
         _native_mouse_move_abs(x, y)
     elif t == "mouse_rel":
-        dx = int(round(float(msg.get("dx", 0))))
-        dy = int(round(float(msg.get("dy", 0))))
+        global _REL_ACC_X, _REL_ACC_Y
+        with _REL_ACC_LOCK:
+            _REL_ACC_X += float(msg.get("dx", 0))
+            _REL_ACC_Y += float(msg.get("dy", 0))
+            dx = int(_REL_ACC_X)
+            dy = int(_REL_ACC_Y)
+            _REL_ACC_X -= dx
+            _REL_ACC_Y -= dy
         if dx or dy:
             _native_mouse_move_rel(dx, dy)
     elif t == "mouse_btn":
@@ -631,6 +786,7 @@ class HostServerController:
                 timer_set = True
             except Exception:
                 pass
+            ptools.boost_process_priority()
         try:
             self._loop.run_until_complete(
                 self._serve(port, password, monitor_idx, quality, max_width, fps, auto_quality, true_color)
@@ -667,6 +823,10 @@ class HostServerController:
         def_true_color: bool,
     ):
         active_clients = 0
+        cached_ips = get_all_local_ips()
+        cached_host_id = ptools.get_host_id()
+        cached_mac = ptools.get_primary_mac_address()
+        cached_tailscale_ip = ptools.detect_tailscale_ip(cached_ips)
 
         async def handle_client(ws, *_args):
             nonlocal active_clients
@@ -702,13 +862,14 @@ class HostServerController:
                 "udp_fallback": False,
             }
             auto_tiers = [
+                (640, 42),
                 (854, 48),
                 (1080, 56),
                 (1280, 62),
                 (1600, 70),
                 (1920, 76),
             ]
-            auto_state = {"tier": 2, "slow": 0, "fast": 0, "rtt_ms": 25.0, "eff_bitrate": 16, "loss_pct": 0.0}
+            auto_state = {"tier": 3, "slow": 0, "fast": 0, "rtt_ms": 25.0, "eff_bitrate": 16, "loss_pct": 0.0}
             stream_state = {
                 "codec": "h264" if pvideo.has_pyav() else "jpeg",
                 "encoder": (pvideo.detect_available_encoders()[0] if pvideo.has_pyav() else "jpeg"),
@@ -771,13 +932,40 @@ class HostServerController:
                     except RuntimeError:
                         pass
 
-            udp_sender = pvideo.UdpVideoSender(video_udp_port, on_client_ready=_on_udp_client_ready)
+            host_id = cached_host_id
+            primary_mac = cached_mac
+            tailscale_ip = cached_tailscale_ip
+
+            def _on_udp_input(msg: dict):
+                if not authed or session_stop.is_set():
+                    return
+                try:
+                    t = msg.get("type")
+                    if t in ("mouse_abs", "mouse_rel", "mouse_btn", "mouse_click", "mouse_scroll", "key", "gp_btn", "gp_stick", "gp_trigger"):
+                        handle_input_event(
+                            msg,
+                            mon_info["left"],
+                            mon_info["top"],
+                            mon_info["width"],
+                            mon_info["height"],
+                        )
+                except Exception:
+                    pass
+
+            udp_sender = pvideo.UdpVideoSender(
+                video_udp_port,
+                on_client_ready=_on_udp_client_ready,
+                on_input=_on_udp_input,
+            )
             udp_started = udp_sender.start()
 
             def _make_ready_payload() -> str:
                 return json.dumps({
                     "type": "ready",
                     "host": socket.gethostname(),
+                    "host_id": host_id,
+                    "mac": primary_mac,
+                    "tailscale_ip": tailscale_ip,
                     "width": mon_info["width"],
                     "height": mon_info["height"],
                     "monitor_idx": capture_state["idx"],
@@ -971,20 +1159,33 @@ class HostServerController:
                     return True
 
                 dx_cam = None
+                dx_video_mode = False
+                dx_target_fps = 0
                 use_dxgi = False
                 dx_idx = max(0, capture_state["idx"] - 1)
 
-                def _try_open_dxcam(target_mon_idx: int):
+                def _try_open_dxcam(target_mon_idx: int, target_fps: int):
+                    nonlocal dx_video_mode, dx_target_fps
                     if not (_HAS_DXCAM and _HAS_NP):
                         return None
                     try:
                         cam = _dxcam.create(output_idx=max(0, target_mon_idx - 1), output_color="BGR")
+                        eff_fps = max(30, min(144, int(target_fps)))
+                        try:
+                            cam.start(target_fps=eff_fps, video_mode=True)
+                            dx_video_mode = True
+                            dx_target_fps = eff_fps
+                        except Exception:
+                            dx_video_mode = False
+                            dx_target_fps = 0
                         return cam
                     except Exception:
+                        dx_video_mode = False
+                        dx_target_fps = 0
                         return None
 
                 def _close_dxcam():
-                    nonlocal dx_cam
+                    nonlocal dx_cam, dx_video_mode, dx_target_fps
                     if dx_cam is not None:
                         try:
                             dx_cam.stop()
@@ -995,11 +1196,13 @@ class HostServerController:
                         except Exception:
                             pass
                         dx_cam = None
+                    dx_video_mode = False
+                    dx_target_fps = 0
 
                 try:
-                    dx_cam = _try_open_dxcam(capture_state["idx"])
+                    dx_cam = _try_open_dxcam(capture_state["idx"], cfg["fps"])
                     use_dxgi = dx_cam is not None
-                    cap_name = "DXGI" if use_dxgi else "MSS"
+                    cap_name = "DXGI-Video" if (use_dxgi and dx_video_mode) else ("DXGI" if use_dxgi else "MSS")
                     enc_hint = pvideo.detect_available_encoders()[0].upper() if pvideo.has_pyav() else "JPEG"
                     self._emit("log", f"Движок: {cap_name} + {enc_hint} (макс. скорость)")
 
@@ -1021,7 +1224,7 @@ class HostServerController:
                                 if _HAS_DXCAM and idx - 1 != dx_idx:
                                     _close_dxcam()
                                     dx_idx = max(0, idx - 1)
-                                    dx_cam = _try_open_dxcam(idx)
+                                    dx_cam = _try_open_dxcam(idx, cfg["fps"])
                                     use_dxgi = dx_cam is not None
 
                             t0 = time.monotonic()
@@ -1031,6 +1234,14 @@ class HostServerController:
                                 q = cfg["quality"]
                                 mw_target = cfg["max_width"]
                             fps_target = cfg["fps"]
+                            eff_dx_fps = max(30, min(144, int(fps_target)))
+                            if use_dxgi and dx_cam is not None and dx_video_mode and abs(eff_dx_fps - dx_target_fps) >= 15:
+                                try:
+                                    dx_cam.stop()
+                                    dx_cam.start(target_fps=eff_dx_fps, video_mode=True)
+                                    dx_target_fps = eff_dx_fps
+                                except Exception:
+                                    dx_video_mode = False
                             true_color = bool(cfg["true_color"])
                             frame_interval = 1.0 / max(15, fps_target)
                             want_h264 = (
@@ -1081,14 +1292,14 @@ class HostServerController:
                             captured_pil = None
                             if use_dxgi and dx_cam is not None:
                                 try:
-                                    fr = dx_cam.grab()
+                                    fr = dx_cam.get_latest_frame() if dx_video_mode else dx_cam.grab()
                                     if fr is not None:
                                         captured_np = fr
                                         dx_miss = 0
                                         last_emit_time = t0
                                     else:
                                         dx_miss += 1
-                                        if (t0 - last_emit_time) >= 0.35 and dx_miss > 24:
+                                        if (t0 - last_emit_time) >= 0.25 and dx_miss > 18:
                                             shot = sct.grab(mon)
                                             arr = _np.frombuffer(shot.bgra, dtype=_np.uint8).reshape(shot.height, shot.width, 4)
                                             captured_np = arr[:, :, :3].copy()
@@ -1591,6 +1802,9 @@ class HostServerController:
                                 "app": "PulseDeck",
                                 "name": socket.gethostname(),
                                 "port": port,
+                                "host_id": cached_host_id,
+                                "mac": cached_mac,
+                                "tailscale_ip": cached_tailscale_ip,
                             }
                         ).encode("utf-8")
                         await loop.sock_sendto(sock, reply, addr)
@@ -1611,7 +1825,8 @@ class HostServerController:
             ping_interval=None,
         ):
             self._emit("started", port)
-            self._emit("log", f"Сервер запущен: ws://0.0.0.0:{port}/stream")
+            lan_urls = ", ".join(f"ws://{ip}:{port}/stream" for ip, _lbl in cached_ips[:4])
+            self._emit("log", f"Сервер запущен (порт {port}). Для IP: {lan_urls}")
             disc_task = asyncio.create_task(discovery_loop())
             await self._stop_event.wait()
             disc_task.cancel()
@@ -1831,18 +2046,27 @@ class PulseDeckHostApp:
         self.ui_queue: "queue.Queue[tuple]" = queue.Queue()
         self.server = HostServerController(self.ui_queue)
         self.tunnel = CloudflareTunnelManager(self.ui_queue)
+        self._cfg = ptools.load_host_config()
+        self.host_id = str(self._cfg.get("host_id") or ptools.get_host_id())
+        self.primary_mac = ptools.get_primary_mac_address()
         self.monitors = list_monitors()
         self.ip_entries = get_all_local_ips()
+        self.tailscale_ip = ptools.detect_tailscale_ip(self.ip_entries)
         self.local_ip = self.ip_entries[0][0]
         self.ip_choice_var = tk.StringVar(value=self._format_ip_entry(self.ip_entries[0]))
         self.public_ip_var = tk.StringVar(value="Внешний IP: проверка…")
+        self.identity_var = tk.StringVar(value=self._format_identity_line())
         self.tunnel_url_var = tk.StringVar(value="Туннель выключен — нажмите кнопку ниже для доступа через 4G/5G")
 
-        self.port_var = tk.StringVar(value="8765")
-        self.password_var = tk.StringVar(value="")
-        self.monitor_var = tk.StringVar(value=self.monitors[0][1])
-        self.quality_var = tk.StringVar(value="Авто (адаптивное качество)")
-        self.fps_var = tk.StringVar(value="120")
+        saved_mon_idx = int(self._cfg.get("monitor_idx", 1) or 1)
+        default_mon_lbl = next((lbl for idx, lbl in self.monitors if idx == saved_mon_idx), self.monitors[0][1])
+        self.port_var = tk.StringVar(value=str(self._cfg.get("port", 8765)))
+        self.password_var = tk.StringVar(value=str(self._cfg.get("password", "")))
+        self.monitor_var = tk.StringVar(value=default_mon_lbl)
+        self.quality_var = tk.StringVar(value=str(self._cfg.get("quality", "Авто (адаптивное качество)")))
+        self.fps_var = tk.StringVar(value=str(self._cfg.get("fps", 120)))
+        self.win_autostart_var = tk.BooleanVar(value=ptools.get_windows_autostart())
+        self.auto_serve_var = tk.BooleanVar(value=bool(self._cfg.get("auto_serve", True)))
         self.status_var = tk.StringVar(value="ОСТАНОВЛЕН")
         self.clients_var = tk.StringVar(value="0")
         self.actual_fps_var = tk.StringVar(value="0 FPS")
@@ -1861,6 +2085,46 @@ class PulseDeckHostApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_queue()
         self._load_public_ip_async()
+        if self.auto_serve_var.get() or ("--autostart" in sys.argv):
+            self.root.after(450, self._auto_start_server_if_idle)
+
+    def _format_identity_line(self) -> str:
+        parts = [f"MAC: {self.primary_mac or '—'}"]
+        if self.tailscale_ip:
+            parts.append(f"Tailscale: {self.tailscale_ip}")
+        parts.append(f"ID: {self.host_id[:8]}")
+        return "  •  ".join(parts)
+
+    def _save_current_config(self):
+        try:
+            port_val = int(self.port_var.get().strip()) if self.port_var.get().strip().isdigit() else 8765
+            mon_label = self.monitor_var.get()
+            mon_idx = next((idx for idx, lbl in self.monitors if lbl == mon_label), 1)
+            fps_val = int(self.fps_var.get() or "120")
+            self._cfg.update({
+                "host_id": self.host_id,
+                "port": port_val,
+                "password": self.password_var.get(),
+                "fps": fps_val,
+                "quality": self.quality_var.get(),
+                "monitor_idx": mon_idx,
+                "auto_serve": bool(self.auto_serve_var.get()),
+            })
+            ptools.save_host_config(self._cfg)
+        except Exception:
+            pass
+
+    def _on_toggle_win_autostart(self):
+        want = bool(self.win_autostart_var.get())
+        ok, msg = ptools.set_windows_autostart(want)
+        if not ok:
+            self.win_autostart_var.set(ptools.get_windows_autostart())
+        self._append_log(msg)
+
+    def _auto_start_server_if_idle(self):
+        if not self.server.running:
+            self._append_log("Автозапуск сервера (режим постоянного доступа)…")
+            self._toggle_server()
 
     def _format_ip_entry(self, entry) -> str:
         ip, label = entry
@@ -2000,6 +2264,14 @@ class PulseDeckHostApp:
         )
         self.ip_combo.pack(fill="x", pady=(2, 6), ipady=2)
         self.ip_combo.bind("<<ComboboxSelected>>", self._on_ip_selected)
+
+        tk.Label(
+            conn_card,
+            textvariable=self.identity_var,
+            font=("Consolas", 8),
+            fg=self.CYAN,
+            bg=self.CARD,
+        ).pack(anchor="w", pady=(0, 4))
 
         fw_row = tk.Frame(conn_card, bg=self.CARD)
         fw_row.pack(fill="x", pady=(2, 4))
@@ -2180,6 +2452,35 @@ class PulseDeckHostApp:
             fg=self.MUTED,
             bg=self.CARD,
         ).pack(anchor="w", pady=(6, 0))
+
+        autostart_row = tk.Frame(self.root, bg=self.BG)
+        autostart_row.pack(fill="x", padx=20, pady=(4, 0))
+
+        tk.Checkbutton(
+            autostart_row,
+            text="Запускать вместе с Windows",
+            variable=self.win_autostart_var,
+            command=self._on_toggle_win_autostart,
+            bg=self.BG,
+            fg=self.TEXT,
+            selectcolor=self.CARD_ALT,
+            activebackground=self.BG,
+            activeforeground=self.CYAN,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 14))
+
+        tk.Checkbutton(
+            autostart_row,
+            text="Автозапуск сервера при открытии",
+            variable=self.auto_serve_var,
+            command=self._save_current_config,
+            bg=self.BG,
+            fg=self.TEXT,
+            selectcolor=self.CARD_ALT,
+            activebackground=self.BG,
+            activeforeground=self.CYAN,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
 
         # Start / Stop button
         self.toggle_btn = tk.Button(
@@ -2565,6 +2866,7 @@ class PulseDeckHostApp:
         quality, max_width, auto_q = self._parse_quality()
         fps = int(self.fps_var.get() or "120")
 
+        self._save_current_config()
         self.addr_label.config(text=f"{self.local_ip}:{port}")
         self.server.start(port, password, mon_idx, quality, max_width, fps, auto_quality=auto_q)
         self.toggle_btn.config(text="■  Остановить сервер", bg=self.ERROR, fg=self.TEXT)
@@ -2649,6 +2951,7 @@ class PulseDeckHostApp:
         self.root.after(120, self._poll_queue)
 
     def _on_close(self):
+        self._save_current_config()
         self._set_privacy_curtain(False)
         ptools.set_local_input_locked(False)
         ptools.restore_windows_resolution()

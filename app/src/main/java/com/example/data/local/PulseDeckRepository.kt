@@ -30,6 +30,14 @@ class PulseDeckRepository(
         pcDao.markConnected(id, System.currentTimeMillis(), latencyMs)
     }
 
+    suspend fun updateHostIdentity(id: Long, hostId: String, macAddress: String, tailscaleIp: String) {
+        pcDao.updateHostIdentity(id, hostId, macAddress, tailscaleIp)
+    }
+
+    suspend fun updateEndpoint(id: Long, ipAddress: String, port: Int, latencyMs: Int) {
+        pcDao.updateEndpoint(id, ipAddress, port, latencyMs)
+    }
+
     suspend fun ensureDefaultPresets() {
         if (presetDao.count() == 0) {
             presetDao.insert(

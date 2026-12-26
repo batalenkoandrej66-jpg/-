@@ -41,7 +41,6 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -51,7 +50,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -85,11 +83,11 @@ fun PcHubScreen(
     isExpanded: Boolean,
     onAddClick: () -> Unit,
     onScanClick: () -> Unit,
-    onOpenSetupGuide: () -> Unit,
     onConnect: (PcProfileEntity) -> Unit,
     onPing: (PcProfileEntity) -> Unit,
     onPingAll: () -> Unit,
     onWakeOnLan: (PcProfileEntity) -> Unit,
+    onWakeAndConnect: (PcProfileEntity) -> Unit,
     onEdit: (PcProfileEntity) -> Unit,
     onDelete: (PcProfileEntity) -> Unit,
     onClearHistory: () -> Unit,
@@ -147,8 +145,7 @@ fun PcHubScreen(
                         localIp = state.localDeviceIp,
                         profileCount = state.profiles.size,
                         onAddClick = onAddClick,
-                        onScanClick = onScanClick,
-                        onPingAll = onPingAll
+                        onScanClick = onScanClick
                     )
                 }
 
@@ -156,9 +153,11 @@ fun PcHubScreen(
                     PcProfileCard(
                         profile = profile,
                         isChecking = state.checkingIds.contains(profile.id),
+                        isWaking = state.wakingIds.contains(profile.id),
                         onConnect = { onConnect(profile) },
                         onPing = { onPing(profile) },
                         onWakeOnLan = { onWakeOnLan(profile) },
+                        onWakeAndConnect = { onWakeAndConnect(profile) },
                         onEdit = { onEdit(profile) },
                         onDelete = { pendingDelete = profile }
                     )
@@ -186,18 +185,13 @@ fun PcHubScreen(
                         localIp = state.localDeviceIp,
                         profileCount = state.profiles.size,
                         onAddClick = onAddClick,
-                        onScanClick = onScanClick,
-                        onPingAll = onPingAll
+                        onScanClick = onScanClick
                     )
                 }
 
                 if (state.profiles.isEmpty()) {
                     item {
-                        EmptyPcHubCard(
-                            onAddClick = onAddClick,
-                            onScanClick = onScanClick,
-                            onOpenSetupGuide = onOpenSetupGuide
-                        )
+                        EmptyPcHubCard()
                     }
                 } else {
                     item {
@@ -236,9 +230,11 @@ fun PcHubScreen(
                             PcProfileCard(
                                 profile = profile,
                                 isChecking = state.checkingIds.contains(profile.id),
+                                isWaking = state.wakingIds.contains(profile.id),
                                 onConnect = { onConnect(profile) },
                                 onPing = { onPing(profile) },
                                 onWakeOnLan = { onWakeOnLan(profile) },
+                                onWakeAndConnect = { onWakeAndConnect(profile) },
                                 onEdit = { onEdit(profile) },
                                 onDelete = { pendingDelete = profile }
                             )
@@ -266,8 +262,7 @@ private fun HeroDeckHeader(
     localIp: String?,
     profileCount: Int,
     onAddClick: () -> Unit,
-    onScanClick: () -> Unit,
-    onPingAll: () -> Unit
+    onScanClick: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -279,30 +274,19 @@ private fun HeroDeckHeader(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-        ) {
-            AsyncDrawableBanner(
-                resId = R.drawable.img_hero_gaming_deck_1798213140310,
-                contentDescription = stringResource(R.string.cd_hero_banner),
-                modifier = Modifier.fillMaxSize()
-            )
-            // Scrim for sharp text contrast
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.horizontalGradient(
-                            0.0f to Color(0xF00A0E14),
-                            0.55f to Color(0xCC0A0E14),
-                            1.0f to Color(0x550A0E14)
-                        )
+                .background(
+                    Brush.linearGradient(
+                        0.0f to MaterialTheme.colorScheme.surface,
+                        0.6f to MaterialTheme.colorScheme.surfaceContainer,
+                        1.0f to MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
                     )
-            )
+                )
+        ) {
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .fillMaxWidth()
                     .padding(18.dp),
-                verticalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -321,19 +305,42 @@ private fun HeroDeckHeader(
                     }
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = stringResource(R.string.hub_title),
-                        style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = stringResource(R.string.hub_subtitle),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.hub_title),
+                            style = MaterialTheme.typography.displaySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.hub_subtitle),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Surface(
+                        modifier = Modifier.size(84.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color(0xFF0A0E14),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        shadowElevation = 6.dp
+                    ) {
+                        AsyncDrawableBanner(
+                            resId = R.drawable.ic_launcher_art_1798213138428,
+                            contentDescription = "Логотип PulseDeck",
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
 
                 Row(
@@ -390,11 +397,7 @@ private fun HeroDeckHeader(
 }
 
 @Composable
-private fun EmptyPcHubCard(
-    onAddClick: () -> Unit,
-    onScanClick: () -> Unit,
-    onOpenSetupGuide: () -> Unit
-) {
+private fun EmptyPcHubCard() {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -444,25 +447,6 @@ private fun EmptyPcHubCard(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-
-            OutlinedButton(
-                onClick = onOpenSetupGuide,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = MaterialTheme.colorScheme.tertiary
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("empty_open_setup_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Terminal,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text("Открыть инструкцию запуска на ПК")
-            }
         }
     }
 }
@@ -471,22 +455,26 @@ private fun EmptyPcHubCard(
 private fun PcProfileCard(
     profile: PcProfileEntity,
     isChecking: Boolean,
+    isWaking: Boolean,
     onConnect: () -> Unit,
     onPing: () -> Unit,
     onWakeOnLan: () -> Unit,
+    onWakeAndConnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isOnline = profile.lastLatencyMs > 0
     val statusColor = when {
+        isWaking -> MaterialTheme.colorScheme.tertiary
         isChecking -> MaterialTheme.colorScheme.primary
         isOnline -> MaterialTheme.colorScheme.secondary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val statusText = when {
+        isWaking -> "Будим ПК…"
         isChecking -> stringResource(R.string.status_checking)
         isOnline -> "${profile.lastLatencyMs} мс"
-        else -> stringResource(R.string.status_offline)
+        else -> "Спит / Выкл"
     }
 
     Card(
@@ -562,20 +550,27 @@ private fun PcProfileCard(
                 StatusPill(
                     label = statusText,
                     color = statusColor,
-                    isChecking = isChecking
+                    isChecking = isChecking || isWaking
                 )
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 MetaChip(text = profile.protocolEnum.displayName)
                 if (profile.useTls) {
                     MetaChip(text = "WSS")
                 }
-                MetaChip(text = profile.defaultModeEnum.displayName)
+                if (profile.tailscaleIp.isNotBlank()) {
+                    MetaChip(text = "Tailscale")
+                }
+                if (profile.macAddress.isNotBlank()) {
+                    MetaChip(text = "WoL")
+                } else if (profile.hostId.isNotBlank()) {
+                    MetaChip(text = "Сохранён")
+                }
                 MetaChip(text = "${profile.targetFps} FPS")
             }
 
@@ -586,23 +581,35 @@ private fun PcProfileCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val showWakePrimary = !isOnline && profile.macAddress.isNotBlank() && !profile.useTls
                 Button(
-                    onClick = onConnect,
+                    onClick = if (showWakePrimary) onWakeAndConnect else onConnect,
+                    enabled = !isWaking,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
+                        containerColor = if (showWakePrimary) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
                         contentColor = MaterialTheme.colorScheme.onPrimary
                     ),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
-                    modifier = Modifier.testTag("connect_pc_button_${profile.id}")
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.testTag(
+                        if (showWakePrimary) "wake_connect_pc_button_${profile.id}" else "connect_pc_button_${profile.id}"
+                    )
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
+                        imageVector = if (showWakePrimary) Icons.Rounded.PowerSettingsNew else Icons.Rounded.PlayArrow,
                         contentDescription = null,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = stringResource(R.string.action_connect),
+                        text = when {
+                            isWaking -> "Будим…"
+                            showWakePrimary -> "Разбудить"
+                            else -> stringResource(R.string.action_connect)
+                        },
                         maxLines = 1,
                         softWrap = false
                     )

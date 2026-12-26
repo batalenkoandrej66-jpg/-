@@ -140,8 +140,11 @@ class PulseDeckWsClient(
     private var decoderJob: Job? = null
     private val latestFrameBytes = AtomicReference<ByteArray?>(null)
     private val frameSignal = Channel<Unit>(capacity = Channel.CONFLATED)
-    private val bitmapRing = arrayOfNulls<Bitmap>(3)
+    private val bitmapRing = arrayOfNulls<Bitmap>(2)
     private var bitmapRingIdx = 0
+    private val decodeTempStorage = ByteArray(16 * 1024)
+    private val ackJson = """{"type":"ack"}"""
+    private val idrJson = """{"type":"request_idr"}"""
 
     @Volatile
     private var lastMouseAbsSentMs = 0L
@@ -194,7 +197,7 @@ class PulseDeckWsClient(
         val prev = lastIdrRequestMs.get()
         if (now - prev < 240L) return
         if (lastIdrRequestMs.compareAndSet(prev, now)) {
-            webSocket?.send("""{"type":"request_idr"}""")
+            webSocket?.send(idrJson)
         }
     }
 
@@ -245,10 +248,22 @@ class PulseDeckWsClient(
         activeTransportLabel = "WS"
         lastFpsTickMs.set(System.currentTimeMillis())
 
+        val rawLower = profile.ipAddress.trim().lowercase()
+        val explicitWss = rawLower.startsWith("wss://") || rawLower.startsWith("https://")
         val parsed = NetworkValidators.parseEndpoint(profile.ipAddress, profile.port, profile.useTls)
         val cleanHost = parsed.host
-        val effectivePort = parsed.port ?: if (parsed.useTls) 443 else profile.port
-        val useTls = parsed.useTls || effectivePort == 443
+        val isPlainIpv4 = NetworkValidators.isIpv4(cleanHost)
+        val useTls = if (isPlainIpv4 && !explicitWss) {
+            false
+        } else {
+            parsed.useTls || (parsed.port == 443 && !isPlainIpv4)
+        }
+        val rawPort = parsed.port ?: if (useTls) 443 else profile.port
+        val effectivePort = if (!useTls && isPlainIpv4 && rawPort == 443) {
+            com.example.data.local.RemoteProtocol.PULSEDECK_WS.defaultPort
+        } else {
+            rawPort
+        }
         connectedHost = cleanHost
         connectedUseTls = useTls
         activeNetworkLabel = detectNetworkLabel(cleanHost, useTls)
@@ -319,7 +334,7 @@ class PulseDeckWsClient(
                             val isKey = (flags and 0x01) != 0
                             val nal = arr.copyOfRange(11, arr.size)
                             h264Decoder.submitFrame(nal, isKey, encMs)
-                            ws.send("""{"type":"ack"}""")
+                            ws.send(ackJson)
                         }
                         return
                     }
@@ -327,7 +342,7 @@ class PulseDeckWsClient(
                         // JPEG-кадр (резервный / совместимый режим)
                         latestFrameBytes.set(arr)
                         frameSignal.trySend(Unit)
-                        ws.send("""{"type":"ack"}""")
+                        ws.send(ackJson)
                     }
                 }
             }
@@ -349,18 +364,23 @@ class PulseDeckWsClient(
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 stopHeartbeat()
                 if (!closedByClient) {
+                    val rawMsg = t.message.orEmpty()
                     val friendly = when {
-                        t is java.net.UnknownHostException || t.message?.contains("Unable to resolve host", ignoreCase = true) == true ->
-                            "Адрес $cleanHost не найден.\n\nЕсли это ссылка Cloudflare Tunnel (trycloudflare.com), убедитесь, что туннель на ПК включён — при перезапуске ссылка обновляется."
-                        t.message?.contains("refused", ignoreCase = true) == true ->
-                            "ПК отклонил подключение на порту $effectivePort.\n\n1. Убедитесь, что в PulseDeckHost.exe нажато «Запустить сервер».\n2. Нажмите на ПК «Открыть порт в Брандмауэре».\n3. Для интернета включите «Интернет-туннель (wss://)»."
-                        t.message?.contains("timed out", ignoreCase = true) == true ->
-                            "Таймаут подключения к $targetLabel.\n\n• Дома: телефон и ПК должны быть в одном Wi-Fi.\n• Далеко от дома: включите «Интернет-туннель» в PulseDeckHost.exe и вставьте wss:// ссылку."
-                        t.message?.contains("No route", ignoreCase = true) == true ||
-                            t.message?.contains("ENETUNREACH", ignoreCase = true) == true ->
-                            "ПК недоступен из текущей сети.\n\nДля подключения через 4G/5G или другой Wi-Fi используйте wss:// интернет-туннель из PulseDeckHost.exe."
+                        t is javax.net.ssl.SSLException || rawMsg.contains("SSL", ignoreCase = true) ->
+                            "Ошибка TLS ($endpoint).\n\nДля подключения по локальному IP отключите режим wss:// и выберите «Локально (IP / ws://)» с портом 8765."
+                        rawMsg.contains("CLEARTEXT", ignoreCase = true) ->
+                            "Система заблокировала ws:// ($endpoint).\n\nПереустановите актуальный APK PulseDeck или используйте wss://."
+                        t is java.net.UnknownHostException || rawMsg.contains("Unable to resolve host", ignoreCase = true) ->
+                            "Адрес $cleanHost не найден.\n\nПопытка: $endpoint\nЕсли это ссылка Cloudflare Tunnel (trycloudflare.com), убедитесь, что туннель на ПК включён — при перезапуске ссылка обновляется."
+                        rawMsg.contains("refused", ignoreCase = true) ->
+                            "ПК отклонил подключение ($endpoint).\n\n1. Убедитесь, что в PulseDeckHost.exe нажато «Запустить сервер».\n2. Нажмите на ПК «Открыть порт в Брандмауэре».\n3. Для интернета включите «Интернет-туннель (wss://)»."
+                        rawMsg.contains("timed out", ignoreCase = true) ->
+                            "Таймаут подключения ($endpoint).\n\n• Дома: телефон и ПК должны быть в одном Wi-Fi, а на ПК нажато «Открыть порт в Брандмауэре» (TCP $effectivePort).\n• Далеко от дома: используйте wss:// ссылку или Tailscale IP."
+                        rawMsg.contains("No route", ignoreCase = true) ||
+                            rawMsg.contains("ENETUNREACH", ignoreCase = true) ->
+                            "ПК недоступен из текущей сети ($endpoint).\n\nДля подключения через 4G/5G или другой Wi-Fi используйте wss:// интернет-туннель или Tailscale."
                         else ->
-                            t.localizedMessage ?: "Не удалось подключиться к $targetLabel."
+                            "Не удалось подключиться к $endpoint.\n\nПричина: ${t.localizedMessage ?: t.javaClass.simpleName}"
                     }
                     _state.value = RemoteSessionState.Error(
                         title = "Нет соединения с ПК",
@@ -502,6 +522,12 @@ class PulseDeckWsClient(
                     }
                     if (monitors.isNotEmpty() || resolutions.isNotEmpty()) {
                         _events.tryEmit(RemoteSessionEvent.HostCapabilities(monitorIdx, monitors, resolutions))
+                    }
+                    val hostId = json.optString("host_id", "").trim()
+                    val hostMac = json.optString("mac", "").trim()
+                    val hostTailscale = json.optString("tailscale_ip", "").trim()
+                    if (hostId.isNotEmpty() || hostMac.isNotEmpty() || hostTailscale.isNotEmpty()) {
+                        _events.tryEmit(RemoteSessionEvent.HostIdentity(hostId, hostMac, hostTailscale))
                     }
                     val hostCodec = json.optString("codec", "jpeg")
                     val hostEncoder = json.optString("encoder", hostCodec)
@@ -702,6 +728,7 @@ class PulseDeckWsClient(
                 inPreferredConfig = desiredConfig
                 inMutable = true
                 inDither = false
+                inTempStorage = decodeTempStorage
                 if (reusable != null && !reusable.isRecycled && reusable.config == desiredConfig) {
                     inBitmap = reusable
                     inSampleSize = 1
@@ -714,6 +741,7 @@ class PulseDeckWsClient(
                     inPreferredConfig = desiredConfig
                     inMutable = true
                     inDither = false
+                    inTempStorage = decodeTempStorage
                 }
                 BitmapFactory.decodeByteArray(data, 0, data.size, fallbackOpts)
             } ?: return
@@ -820,11 +848,13 @@ class PulseDeckWsClient(
     override fun sendInput(event: RemoteInputEvent) {
         val ws = webSocket ?: return
         val payload = JSONObject()
+        var preferUdp = false
         when (event) {
             is RemoteInputEvent.MouseMoveAbsolute -> {
                 val now = System.currentTimeMillis()
-                if (now - lastMouseAbsSentMs < 14L) return
+                if (now - lastMouseAbsSentMs < 6L) return
                 lastMouseAbsSentMs = now
+                preferUdp = true
                 payload.put("type", "mouse_abs")
                 payload.put("x", event.normX.coerceIn(0f, 1f).toDouble())
                 payload.put("y", event.normY.coerceIn(0f, 1f).toDouble())
@@ -836,7 +866,7 @@ class PulseDeckWsClient(
                 synchronized(pendingRelLock) {
                     pendingRelDx += event.dx
                     pendingRelDy += event.dy
-                    if (now - lastMouseRelSentMs < 12L) return
+                    if (now - lastMouseRelSentMs < 4L) return
                     lastMouseRelSentMs = now
                     sendDx = pendingRelDx
                     sendDy = pendingRelDy
@@ -844,42 +874,50 @@ class PulseDeckWsClient(
                     pendingRelDy = 0f
                 }
                 if (sendDx == 0f && sendDy == 0f) return
+                preferUdp = true
                 payload.put("type", "mouse_rel")
                 payload.put("dx", sendDx.toDouble())
                 payload.put("dy", sendDy.toDouble())
             }
             is RemoteInputEvent.MouseButtonState -> {
                 flushPendingRelativeMouse(ws)
+                preferUdp = true
                 payload.put("type", "mouse_btn")
                 payload.put("button", event.button.name.lowercase())
                 payload.put("pressed", event.pressed)
             }
             is RemoteInputEvent.MouseClick -> {
                 flushPendingRelativeMouse(ws)
+                preferUdp = true
                 payload.put("type", "mouse_click")
                 payload.put("button", event.button.name.lowercase())
             }
             is RemoteInputEvent.MouseScroll -> {
+                preferUdp = true
                 payload.put("type", "mouse_scroll")
                 payload.put("dy", event.deltaY.toDouble())
             }
             is RemoteInputEvent.KeyState -> {
+                preferUdp = true
                 payload.put("type", "key")
                 payload.put("key", event.key.lowercase())
                 payload.put("pressed", event.pressed)
             }
             is RemoteInputEvent.GamepadButtonState -> {
+                preferUdp = true
                 payload.put("type", "gp_btn")
                 payload.put("button", event.button.name)
                 payload.put("pressed", event.pressed)
             }
             is RemoteInputEvent.GamepadStick -> {
+                preferUdp = true
                 payload.put("type", "gp_stick")
                 payload.put("stick", event.stick)
                 payload.put("x", event.x.coerceIn(-1f, 1f).toDouble())
                 payload.put("y", event.y.coerceIn(-1f, 1f).toDouble())
             }
             is RemoteInputEvent.GamepadTrigger -> {
+                preferUdp = true
                 payload.put("type", "gp_trigger")
                 payload.put("side", event.side)
                 payload.put("value", event.value.coerceIn(0f, 1f).toDouble())
@@ -972,7 +1010,14 @@ class PulseDeckWsClient(
                 payload.put("type", "reset_all")
             }
         }
-        ws.send(payload.toString())
+        val text = payload.toString()
+        if (preferUdp) {
+            val udp = udpReceiver
+            if (udp != null && udp.isAcked && udp.sendInputPacket(text.toByteArray(Charsets.UTF_8))) {
+                return
+            }
+        }
+        ws.send(text)
     }
 
     private fun flushPendingRelativeMouse(ws: WebSocket) {
@@ -985,13 +1030,16 @@ class PulseDeckWsClient(
             pendingRelDy = 0f
         }
         if (sendDx != 0f || sendDy != 0f) {
-            ws.send(
-                JSONObject().apply {
-                    put("type", "mouse_rel")
-                    put("dx", sendDx.toDouble())
-                    put("dy", sendDy.toDouble())
-                }.toString()
-            )
+            val text = JSONObject().apply {
+                put("type", "mouse_rel")
+                put("dx", sendDx.toDouble())
+                put("dy", sendDy.toDouble())
+            }.toString()
+            val udp = udpReceiver
+            if (udp != null && udp.isAcked && udp.sendInputPacket(text.toByteArray(Charsets.UTF_8))) {
+                return
+            }
+            ws.send(text)
         }
     }
 

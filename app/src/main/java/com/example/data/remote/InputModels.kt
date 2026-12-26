@@ -98,6 +98,11 @@ sealed interface RemoteSessionEvent {
         val monitors: List<RemoteMonitor>,
         val resolutions: List<RemoteResolution>
     ) : RemoteSessionEvent
+    data class HostIdentity(
+        val hostId: String,
+        val macAddress: String,
+        val tailscaleIp: String
+    ) : RemoteSessionEvent
     data class StreamInfo(
         val codec: String,
         val encoder: String,

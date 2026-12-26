@@ -5,6 +5,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -31,9 +32,45 @@ class UdpVideoReceiver(
     private val windowExpected = AtomicInteger(0)
     private val windowDropped = AtomicInteger(0)
 
+    @Volatile
     private var socket: DatagramSocket? = null
+    @Volatile
+    private var targetAddress: InetAddress? = null
     private var recvThread: Thread? = null
     private var keepaliveThread: Thread? = null
+    private var inputExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PulseDeck-UdpInput").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+        }
+    }
+
+    val isAcked: Boolean get() = running.get() && acked.get()
+
+    /**
+     * Sends raw gaming input over UDP (magic "PDI1" + uint32 LE token + UTF-8 JSON).
+     * Dispatches on a dedicated ordered background thread to stay non-blocking on UI threads.
+     */
+    fun sendInputPacket(jsonBytes: ByteArray): Boolean {
+        val sock = socket ?: return false
+        val addr = targetAddress ?: return false
+        if (!running.get() || !acked.get()) return false
+        if (jsonBytes.size > 1400) return false
+        val pktBytes = ByteBuffer.allocate(8 + jsonBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(INPUT_MAGIC)
+            putInt(token)
+            put(jsonBytes)
+        }.array()
+        val packet = DatagramPacket(pktBytes, pktBytes.size, addr, port)
+        return try {
+            inputExecutor.execute {
+                runCatching { sock.send(packet) }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun start() {
         if (running.getAndSet(true)) return
@@ -56,9 +93,10 @@ class UdpVideoReceiver(
     private fun runReceiver() {
         try {
             val targetAddr = InetAddress.getByName(host)
+            targetAddress = targetAddr
             val sock = DatagramSocket().apply {
                 receiveBufferSize = 512 * 1024
-                sendBufferSize = 64 * 1024
+                sendBufferSize = 128 * 1024
                 soTimeout = 400
             }
             socket = sock
@@ -93,6 +131,9 @@ class UdpVideoReceiver(
 
             val recvBuf = ByteArray(1600)
             val packet = DatagramPacket(recvBuf, recvBuf.size)
+            val assemblyBuf = ByteArray(512 * 1024)
+            var chunkSeen = BooleanArray(512)
+            val fixedStride = 1180
 
             // Single active frame assembler (always prefer latest frame, drop older incomplete ones)
             var currentFrameId = -1L
@@ -101,7 +142,9 @@ class UdpVideoReceiver(
             var currentEncMs = 0
             var expectedChunks = 0
             var receivedChunks = 0
-            var chunks: Array<ByteArray?> = emptyArray()
+            var assembledMaxEnd = 0
+            var useFastBuf = true
+            var fallbackChunks: Array<ByteArray?> = emptyArray()
 
             while (running.get()) {
                 try {
@@ -187,34 +230,87 @@ class UdpVideoReceiver(
                     currentEncMs = encMs
                     expectedChunks = chunkCount
                     receivedChunks = 0
-                    chunks = arrayOfNulls(chunkCount)
+                    assembledMaxEnd = 0
+                    if (chunkCount * fixedStride <= assemblyBuf.size) {
+                        useFastBuf = true
+                        if (chunkSeen.size < chunkCount) {
+                            chunkSeen = BooleanArray(chunkCount)
+                        }
+                        java.util.Arrays.fill(chunkSeen, 0, chunkCount, false)
+                        fallbackChunks = emptyArray()
+                    } else {
+                        useFastBuf = false
+                        fallbackChunks = arrayOfNulls(chunkCount)
+                    }
                 }
 
-                if (chunks.getOrNull(chunkIdx) == null) {
-                    val payloadLen = len - HEADER_SIZE
+                val payloadLen = len - HEADER_SIZE
+                if (useFastBuf) {
+                    val destOffset = chunkIdx * fixedStride
+                    val expectedStrideMatch = (chunkIdx == chunkCount - 1 && payloadLen <= fixedStride) ||
+                        (chunkIdx < chunkCount - 1 && payloadLen == fixedStride)
+                    if (expectedStrideMatch && destOffset + payloadLen <= assemblyBuf.size) {
+                        if (!chunkSeen[chunkIdx]) {
+                            System.arraycopy(recvBuf, HEADER_SIZE, assemblyBuf, destOffset, payloadLen)
+                            chunkSeen[chunkIdx] = true
+                            val end = destOffset + payloadLen
+                            if (end > assembledMaxEnd) assembledMaxEnd = end
+                            receivedChunks++
+                        }
+                    } else {
+                        // Unexpected stride — seamlessly switch current frame to dynamic fallback
+                        useFastBuf = false
+                        fallbackChunks = arrayOfNulls(expectedChunks)
+                        for (i in 0 until expectedChunks) {
+                            if (chunkSeen[i]) {
+                                val off = i * fixedStride
+                                val partLen = if (i == expectedChunks - 1) {
+                                    (assembledMaxEnd - off).coerceAtLeast(0)
+                                } else fixedStride
+                                val copy = ByteArray(partLen)
+                                System.arraycopy(assemblyBuf, off, copy, 0, partLen)
+                                fallbackChunks[i] = copy
+                            }
+                        }
+                        if (fallbackChunks.getOrNull(chunkIdx) == null) {
+                            val copy = ByteArray(payloadLen)
+                            System.arraycopy(recvBuf, HEADER_SIZE, copy, 0, payloadLen)
+                            fallbackChunks[chunkIdx] = copy
+                            receivedChunks++
+                        }
+                    }
+                } else if (fallbackChunks.getOrNull(chunkIdx) == null) {
                     val copy = ByteArray(payloadLen)
                     System.arraycopy(recvBuf, HEADER_SIZE, copy, 0, payloadLen)
-                    chunks[chunkIdx] = copy
+                    fallbackChunks[chunkIdx] = copy
                     receivedChunks++
                 }
 
                 if (receivedChunks == expectedChunks) {
-                    var totalSize = 0
-                    for (part in chunks) {
-                        totalSize += part?.size ?: 0
-                    }
-                    val full = ByteArray(totalSize)
-                    var offset = 0
-                    for (part in chunks) {
-                        if (part != null) {
-                            System.arraycopy(part, 0, full, offset, part.size)
-                            offset += part.size
+                    val full = if (useFastBuf) {
+                        val out = ByteArray(assembledMaxEnd)
+                        System.arraycopy(assemblyBuf, 0, out, 0, assembledMaxEnd)
+                        out
+                    } else {
+                        var totalSize = 0
+                        for (part in fallbackChunks) {
+                            totalSize += part?.size ?: 0
                         }
+                        val out = ByteArray(totalSize)
+                        var offset = 0
+                        for (part in fallbackChunks) {
+                            if (part != null) {
+                                System.arraycopy(part, 0, out, offset, part.size)
+                                offset += part.size
+                            }
+                        }
+                        out
                     }
                     currentFrameId = -1L
                     expectedChunks = 0
                     receivedChunks = 0
-                    chunks = emptyArray()
+                    assembledMaxEnd = 0
+                    fallbackChunks = emptyArray()
                     onFrame(full, isH264, isKey, encMs)
                 }
             }
@@ -238,6 +334,8 @@ class UdpVideoReceiver(
         keepaliveThread?.interrupt()
         keepaliveThread = null
         closeSocket()
+        targetAddress = null
+        inputExecutor.shutdownNow()
         recvThread = null
     }
 
@@ -245,5 +343,6 @@ class UdpVideoReceiver(
         private const val HEADER_SIZE = 22
         private const val FLAG_KEYFRAME = 0x01
         private const val FLAG_H264 = 0x02
+        private val INPUT_MAGIC = "PDI1".toByteArray(Charsets.US_ASCII)
     }
 }

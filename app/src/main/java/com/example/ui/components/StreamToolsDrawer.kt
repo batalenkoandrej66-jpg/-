@@ -117,6 +117,8 @@ fun StreamToolsDrawer(
     onTransportModeChange: (TransportMode) -> Unit,
     onBitrateChange: (Int) -> Unit,
     onRequestIdr: () -> Unit,
+    onApplyGameMode: () -> Unit,
+    onApplyBudgetMode: () -> Unit,
     onSwitchMonitor: (Int) -> Unit,
     onSetResolution: (Int, Int) -> Unit,
     onRestoreResolution: () -> Unit,
@@ -248,6 +250,8 @@ fun StreamToolsDrawer(
                             onTransportModeChange = onTransportModeChange,
                             onBitrateChange = onBitrateChange,
                             onRequestIdr = onRequestIdr,
+                            onApplyGameMode = onApplyGameMode,
+                            onApplyBudgetMode = onApplyBudgetMode,
                             onSwitchMonitor = onSwitchMonitor,
                             onSetResolution = onSetResolution,
                             onRestoreResolution = onRestoreResolution,
@@ -308,6 +312,8 @@ private fun DisplayTabContent(
     onTransportModeChange: (TransportMode) -> Unit,
     onBitrateChange: (Int) -> Unit,
     onRequestIdr: () -> Unit,
+    onApplyGameMode: () -> Unit,
+    onApplyBudgetMode: () -> Unit,
     onSwitchMonitor: (Int) -> Unit,
     onSetResolution: (Int, Int) -> Unit,
     onRestoreResolution: () -> Unit,
@@ -327,6 +333,42 @@ private fun DisplayTabContent(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Button(
+            onClick = onApplyGameMode,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.secondary,
+                contentColor = Color(0xFF0A0E14)
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("drawer_game_mode_button")
+        ) {
+            Text(
+                text = "Игровой режим (CS2 / BeamNG)",
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+        Button(
+            onClick = onApplyBudgetMode,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.primary
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("drawer_budget_mode_button")
+        ) {
+            Text(
+                text = "Макс. FPS (слабый телефон)",
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
         DrawerSectionLabel("Частота кадров и качество")
         DrawerCard {
             Box {
@@ -381,6 +423,7 @@ private fun DisplayTabContent(
                                     StreamQuality.HIGH_2K -> "Высокое 2K (2560px)"
                                     StreamQuality.BALANCED_1080P_HQ -> "Баланс 1080p HQ"
                                     StreamQuality.PERFORMANCE_1080P -> "Скорость 1080p"
+                                    StreamQuality.ECONOMY_540P -> "Бюджет 540p (макс. FPS)"
                                     StreamQuality.CUSTOM -> "Своё (слайдеры)"
                                 }
                                 Text(sub, color = Color.White)
@@ -408,7 +451,7 @@ private fun DisplayTabContent(
                     Slider(
                         value = state.customWidth.toFloat(),
                         onValueChange = { onCustomParamsChange(it.toInt(), state.customQuality) },
-                        valueRange = 800f..3840f,
+                        valueRange = 640f..3840f,
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.primary,
                             activeTrackColor = MaterialTheme.colorScheme.primary
