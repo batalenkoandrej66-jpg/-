@@ -82,11 +82,28 @@ enum class RemoteSystemAction(val actionKey: String, val label: String) {
     SHUTDOWN("shutdown", "Выключение")
 }
 
+enum class VideoCodecMode(val wireValue: String, val displayName: String) {
+    AUTO_H264("auto_h264", "Авто H.264"),
+    JPEG_ONLY("jpeg_only", "Только JPEG")
+}
+
+enum class TransportMode(val wireValue: String, val displayName: String) {
+    AUTO_UDP("auto_udp", "Авто UDP/WS"),
+    WS_ONLY("ws_only", "Только WS")
+}
+
 sealed interface RemoteSessionEvent {
     data class HostCapabilities(
         val monitorIdx: Int,
         val monitors: List<RemoteMonitor>,
         val resolutions: List<RemoteResolution>
+    ) : RemoteSessionEvent
+    data class StreamInfo(
+        val codec: String,
+        val encoder: String,
+        val transport: String,
+        val bitrateMbps: Int,
+        val encMs: Int
     ) : RemoteSessionEvent
     data class ClipboardReceived(val text: String) : RemoteSessionEvent
     data class ChatReceived(val message: ChatMessage) : RemoteSessionEvent
@@ -117,8 +134,12 @@ sealed interface RemoteInputEvent {
         val maxWidth: Int,
         val targetFps: Int,
         val trueColor: Boolean = false,
-        val autoQuality: Boolean = false
+        val autoQuality: Boolean = false,
+        val codecMode: VideoCodecMode = VideoCodecMode.AUTO_H264,
+        val transportMode: TransportMode = TransportMode.AUTO_UDP,
+        val bitrateMbps: Int = 16
     ) : RemoteInputEvent
+    data object RequestIdr : RemoteInputEvent
     data class SwitchMonitor(val index: Int) : RemoteInputEvent
     data class SetResolution(val width: Int, val height: Int) : RemoteInputEvent
     data object RestoreResolution : RemoteInputEvent

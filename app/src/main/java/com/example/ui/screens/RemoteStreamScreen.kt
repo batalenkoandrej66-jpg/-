@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -11,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -71,6 +76,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.local.ControlMode
 import com.example.data.local.CustomButtonItem
@@ -87,14 +94,20 @@ import com.example.ui.components.GamepadOverlay
 import com.example.ui.components.StatusPill
 import com.example.ui.components.StreamToolsDrawer
 import com.example.ui.components.TouchpadOverlay
+import com.example.data.remote.StreamTelemetry
+import com.example.data.remote.TransportMode
+import com.example.data.remote.VideoCodecMode
 import com.example.ui.viewmodel.ActiveSessionUiState
 import com.example.ui.viewmodel.ToolsDrawerTab
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun RemoteStreamScreen(
     state: ActiveSessionUiState,
+    telemetryFlow: StateFlow<StreamTelemetry>,
     isInPip: Boolean = false,
+    onAttachVideoSurface: (Surface?) -> Unit,
     onInput: (RemoteInputEvent) -> Unit,
     onResetInputs: () -> Unit,
     onControlModeChange: (ControlMode) -> Unit,
@@ -117,6 +130,10 @@ fun RemoteStreamScreen(
     onCustomParamsChange: (Int, Int) -> Unit,
     onFpsChange: (Int) -> Unit,
     onTrueColorChange: (Boolean) -> Unit,
+    onCodecModeChange: (VideoCodecMode) -> Unit,
+    onTransportModeChange: (TransportMode) -> Unit,
+    onBitrateChange: (Int) -> Unit,
+    onRequestIdr: () -> Unit,
     onAdaptiveAntiOcclusionChange: (Boolean) -> Unit,
     onSwitchMonitor: (Int) -> Unit,
     onSetResolution: (Int, Int) -> Unit,
@@ -282,7 +299,17 @@ fun RemoteStreamScreen(
                             .then(insetModifier)
                             .clipToBounds()
                     ) {
-                        if (s.frame != null) {
+                        if (s.isH264Active) {
+                            H264TextureSurface(
+                                remoteWidth = s.remoteWidth,
+                                remoteHeight = s.remoteHeight,
+                                scaleMode = state.scaleMode,
+                                zoomScale = state.zoomScale,
+                                panX = state.panX,
+                                panY = state.panY,
+                                onAttachSurface = onAttachVideoSurface
+                            )
+                        } else if (s.frame != null) {
                             Image(
                                 bitmap = s.frame.asImageBitmap(),
                                 contentDescription = stringResource(R.string.cd_remote_frame),
@@ -420,27 +447,14 @@ fun RemoteStreamScreen(
                                 ControlMode.VIEW_ONLY -> Unit
                             }
 
-                            // Телеметрия слева сверху в стиле StarDesk
-                            Column(
+                            // Изолированная телеметрия слева сверху (обновляется 4 раза/сек без перерисовки видео и стиков)
+                            StreamTelemetryOverlay(
+                                telemetryFlow = telemetryFlow,
+                                qualityLabel = state.quality.shortLabel,
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
                                     .padding(start = 8.dp, top = 6.dp)
-                                    .background(Color(0x88000000), RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 8.dp, vertical = 5.dp)
-                                    .testTag("stream_telemetry_overlay"),
-                                verticalArrangement = Arrangement.spacedBy(1.dp)
-                            ) {
-                                val pingText = if (s.latencyMs > 0) "${s.latencyMs} мс" else "— мс"
-                                val mbpsText = String.format("%.1f Мбит/с", s.bitrateMbps)
-                                val lossText = String.format("%.1f%% loss", s.lossPercent)
-                                TelemetryLine("${s.fps} fps", MaterialTheme.colorScheme.primary)
-                                TelemetryLine(mbpsText, Color.White.copy(alpha = 0.88f))
-                                TelemetryLine(pingText, if (s.latencyMs in 1..35) MaterialTheme.colorScheme.secondary else Color(0xFFFFCA28))
-                                TelemetryLine("${s.frameDecodeMs} ms frm", Color.White.copy(alpha = 0.78f))
-                                TelemetryLine(lossText, Color.White.copy(alpha = 0.72f))
-                                TelemetryLine(state.quality.shortLabel, Color.White.copy(alpha = 0.82f))
-                                TelemetryLine(s.networkLabel, Color.White.copy(alpha = 0.72f))
-                            }
+                            )
 
                             // Панель редактирования своего макета
                             if (state.editLayoutMode) {
@@ -611,6 +625,10 @@ fun RemoteStreamScreen(
                         onQualityChange = onQualityChange,
                         onCustomParamsChange = onCustomParamsChange,
                         onTrueColorChange = onTrueColorChange,
+                        onCodecModeChange = onCodecModeChange,
+                        onTransportModeChange = onTransportModeChange,
+                        onBitrateChange = onBitrateChange,
+                        onRequestIdr = onRequestIdr,
                         onSwitchMonitor = onSwitchMonitor,
                         onSetResolution = onSetResolution,
                         onRestoreResolution = onRestoreResolution,
@@ -763,6 +781,129 @@ fun RemoteStreamScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun H264TextureSurface(
+    remoteWidth: Int,
+    remoteHeight: Int,
+    scaleMode: ScaleMode,
+    zoomScale: Float,
+    panX: Float,
+    panY: Float,
+    onAttachSurface: (Surface?) -> Unit
+) {
+    var activeSurface by remember { mutableStateOf<Surface?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onAttachSurface(null)
+            activeSurface?.release()
+            activeSurface = null
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer(
+                scaleX = zoomScale,
+                scaleY = zoomScale,
+                translationX = panX,
+                translationY = panY
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        val aspect = (remoteWidth.toFloat() / remoteHeight.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 4f)
+        val boxW = maxWidth
+        val boxH = maxHeight
+        val boxAspect = if (boxH.value > 0f) boxW.value / boxH.value else aspect
+        val viewMod = when (scaleMode) {
+            ScaleMode.FIT -> {
+                if (boxAspect > aspect) {
+                    Modifier.height(boxH).width(boxH * aspect)
+                } else {
+                    Modifier.width(boxW).height(boxW / aspect)
+                }
+            }
+            ScaleMode.FILL -> {
+                if (boxAspect > aspect) {
+                    Modifier.width(boxW).height(boxW / aspect)
+                } else {
+                    Modifier.height(boxH).width(boxH * aspect)
+                }
+            }
+            ScaleMode.ORIGINAL -> Modifier.fillMaxSize()
+        }
+
+        AndroidView(
+            modifier = viewMod.testTag("h264_video_surface"),
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    isOpaque = true
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                            activeSurface?.release()
+                            val s = Surface(st)
+                            activeSurface = s
+                            onAttachSurface(s)
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            onAttachSurface(null)
+                            activeSurface?.release()
+                            activeSurface = null
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun StreamTelemetryOverlay(
+    telemetryFlow: StateFlow<StreamTelemetry>,
+    qualityLabel: String,
+    modifier: Modifier = Modifier
+) {
+    val t by telemetryFlow.collectAsStateWithLifecycle()
+    val pingText = if (t.latencyMs > 0) "${t.latencyMs} мс" else "— мс"
+    val pingColor = when {
+        t.latencyMs in 1..25 -> MaterialTheme.colorScheme.secondary
+        t.latencyMs in 26..50 -> Color(0xFFFFCA28)
+        t.latencyMs > 50 -> MaterialTheme.colorScheme.error
+        else -> Color.White.copy(alpha = 0.72f)
+    }
+    val lossColor = if (t.lossPercent > 0.5f) Color(0xFFFFCA28) else Color.White.copy(alpha = 0.72f)
+    val mbpsText = String.format("%.1f Мбит/с", t.bitrateMbps)
+    val lossText = String.format("%.1f%% loss", t.lossPercent)
+    val timingText = if (t.frameEncodeMs > 0) {
+        "enc ${t.frameEncodeMs} / dec ${t.frameDecodeMs} ms"
+    } else {
+        "${t.frameDecodeMs} ms dec"
+    }
+
+    Column(
+        modifier = modifier
+            .background(Color(0x88000000), RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .testTag("stream_telemetry_overlay"),
+        verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+        TelemetryLine("${t.fps} fps", MaterialTheme.colorScheme.primary)
+        TelemetryLine("${t.codecLabel} • ${t.transportLabel}", Color.White.copy(alpha = 0.90f))
+        TelemetryLine(mbpsText, Color.White.copy(alpha = 0.84f))
+        TelemetryLine(pingText, pingColor)
+        TelemetryLine(timingText, Color.White.copy(alpha = 0.76f))
+        TelemetryLine(lossText, lossColor)
+        TelemetryLine("$qualityLabel • ${t.networkLabel}", Color.White.copy(alpha = 0.72f))
     }
 }
 

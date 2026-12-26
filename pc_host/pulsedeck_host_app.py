@@ -42,6 +42,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import pulsedeck_tools as ptools  # noqa: E402
+import pulsedeck_video as pvideo  # noqa: E402
 
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0
@@ -291,17 +292,21 @@ def open_windows_firewall_port(port: int) -> tuple[bool, str]:
     try:
         import ctypes
         rule_name = f"PulseDeck PC Host {port}"
+        video_udp_port = int(port) + 2
         cmd = (
             f'netsh advfirewall firewall delete rule name="{rule_name}" & '
             f'netsh advfirewall firewall add rule name="{rule_name}" '
             f'dir=in action=allow protocol=TCP localport={port} profile=any & '
+            f'netsh advfirewall firewall delete rule name="PulseDeck Video UDP {video_udp_port}" & '
+            f'netsh advfirewall firewall add rule name="PulseDeck Video UDP {video_udp_port}" '
+            f'dir=in action=allow protocol=UDP localport={video_udp_port} profile=any & '
             f'netsh advfirewall firewall delete rule name="PulseDeck Discovery" & '
             f'netsh advfirewall firewall add rule name="PulseDeck Discovery" '
             f'dir=in action=allow protocol=UDP localport=8766 profile=any'
         )
         res = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmd}", None, 0)
         if res > 32:
-            return True, f"Запрошено разрешение на открытие TCP-порта {port} в Брандмауэре Windows."
+            return True, f"Запрошено разрешение на открытие TCP {port} и UDP {video_udp_port} в Брандмауэре Windows."
         return False, "Не удалось запросить права администратора."
     except Exception as exc:
         return False, f"Ошибка настройки Брандмауэра: {exc}"
@@ -668,14 +673,14 @@ class HostServerController:
             remote = getattr(ws, "remote_address", ("?", 0))
             client_ip = remote[0] if isinstance(remote, (list, tuple)) and remote else str(remote)
 
-            # Отключаем алгоритм Нейгла (TCP_NODELAY) и расширяем буфер отправки (1 МБ) для высокого FPS
+            # Отключаем алгоритм Нейгла (TCP_NODELAY) и держим компактный буфер (256 КБ) против bufferbloat
             try:
                 transport = getattr(ws, "transport", None)
                 raw_sock = transport.get_extra_info("socket") if transport else None
                 if raw_sock is not None:
                     raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     try:
-                        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+                        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
                     except Exception:
                         pass
             except Exception:
@@ -691,6 +696,10 @@ class HostServerController:
                 "fps": def_fps,
                 "auto_quality": def_auto,
                 "true_color": def_true_color,
+                "codec_mode": "auto_h264",
+                "transport_mode": "auto_udp",
+                "bitrate_mbps": 16,
+                "udp_fallback": False,
             }
             auto_tiers = [
                 (854, 48),
@@ -699,7 +708,15 @@ class HostServerController:
                 (1600, 70),
                 (1920, 76),
             ]
-            auto_state = {"tier": 2, "slow": 0, "fast": 0, "rtt_ms": 25.0}
+            auto_state = {"tier": 2, "slow": 0, "fast": 0, "rtt_ms": 25.0, "eff_bitrate": 16, "loss_pct": 0.0}
+            stream_state = {
+                "codec": "h264" if pvideo.has_pyav() else "jpeg",
+                "encoder": (pvideo.detect_available_encoders()[0] if pvideo.has_pyav() else "jpeg"),
+                "transport": "ws",
+                "dirty": True,
+                "force_idr": True,
+                "enc_ms": 0,
+            }
             authed = not bool(password)
             capture_state = {"idx": monitor_idx, "dirty": False}
             mon_info = {"left": 0, "top": 0, "width": 1920, "height": 1080}
@@ -742,6 +759,21 @@ class HostServerController:
 
             self._active_send = safe_send
 
+            video_udp_port = int(port) + 2
+
+            def _on_udp_client_ready(addr):
+                stream_state["transport"] = "udp"
+                stream_state["force_idr"] = True
+                self._emit("log", f"Прямой UDP-канал активен: {addr[0]}:{addr[1]}")
+                if not session_stop.is_set() and not loop.is_closed():
+                    try:
+                        asyncio.run_coroutine_threadsafe(_send_stream_info(), loop)
+                    except RuntimeError:
+                        pass
+
+            udp_sender = pvideo.UdpVideoSender(video_udp_port, on_client_ready=_on_udp_client_ready)
+            udp_started = udp_sender.start()
+
             def _make_ready_payload() -> str:
                 return json.dumps({
                     "type": "ready",
@@ -751,7 +783,23 @@ class HostServerController:
                     "monitor_idx": capture_state["idx"],
                     "monitors": list_monitors_detailed(),
                     "resolutions": ptools.list_supported_resolutions(),
+                    "codec": stream_state["codec"],
+                    "encoder": stream_state["encoder"],
+                    "transport": stream_state["transport"],
+                    "udp_port": video_udp_port if udp_started else 0,
+                    "udp_token": udp_sender.token if udp_started else 0,
+                    "bitrate_mbps": int(cfg["bitrate_mbps"]),
                 })
+
+            async def _send_stream_info():
+                await safe_send(json.dumps({
+                    "type": "stream_info",
+                    "codec": stream_state["codec"],
+                    "encoder": stream_state["encoder"],
+                    "transport": stream_state["transport"],
+                    "bitrate_mbps": int(auto_state["eff_bitrate"]),
+                    "enc_ms": int(stream_state["enc_ms"]),
+                }))
 
             async def _send_notice(msg_text: str, ok: bool = True):
                 await safe_send(json.dumps({
@@ -845,26 +893,70 @@ class HostServerController:
                 return local_buf.getvalue()
 
             def capture_worker():
-                """Многопоточный захват и сжатие: DXGI (dxcam) / MSS + параллельный OpenCV libjpeg-turbo."""
+                """Низколатентный захват: DXGI/MSS -> прямой NVENC/x264 H.264 (или откат на Turbo-JPEG) -> UDP/WS."""
                 seq_counter = 0
                 last_sig = None
                 last_emit_time = 0.0
                 cpu_cnt = os.cpu_count() or 2
-                workers = 3 if cpu_cnt >= 6 else (2 if cpu_cnt >= 3 else 1)
+                workers = 2 if cpu_cnt >= 3 else 1
                 pending_lock = threading.Lock()
                 pending_count = {"n": 0}
                 pool = ThreadPoolExecutor(max_workers=workers)
+                h264_enc = None
+                h264_failed_permanent = False
+                h264_err_count = 0
+                cap_fps_count = 0
+                cap_fps_t0 = time.monotonic()
 
-                def _submit_encode(seq_id: int, payload, is_np_bgr: bool, mw_target: int, q: int, true_color: bool):
+                def _emit_info_async():
+                    if not session_stop.is_set() and not loop.is_closed():
+                        try:
+                            asyncio.run_coroutine_threadsafe(_send_stream_info(), loop)
+                        except RuntimeError:
+                            pass
+
+                def _close_h264():
+                    nonlocal h264_enc
+                    if h264_enc is not None:
+                        try:
+                            h264_enc.close()
+                        except Exception:
+                            pass
+                        h264_enc = None
+
+                def _target_even_dims(src_w: int, src_h: int, max_w: int) -> tuple[int, int]:
+                    if src_w > max_w:
+                        tw = max_w
+                        th = int(src_h * (max_w / float(src_w)))
+                    else:
+                        tw, th = src_w, src_h
+                    return max(320, (tw // 2) * 2), max(180, (th // 2) * 2)
+
+                def _submit_jpeg_encode(seq_id: int, payload, is_np_bgr: bool, mw_target: int, q: int, true_color: bool, send_ts_ms: int):
                     def _job():
                         try:
+                            et0 = time.monotonic()
                             data = _encode_jpeg_bytes(payload, is_np_bgr, mw_target, q, true_color)
+                            enc_ms = max(1, int((time.monotonic() - et0) * 1000))
+                            stream_state["enc_ms"] = enc_ms
                             if data:
-                                with frame_lock:
-                                    if seq_id > latest_frame["seq"]:
-                                        latest_frame["bytes"] = data
-                                        latest_frame["seq"] = seq_id
-                                _notify_loop(frame_ready)
+                                use_udp = (
+                                    udp_sender.has_live_client()
+                                    and not cfg["udp_fallback"]
+                                    and cfg["transport_mode"] != "ws_only"
+                                )
+                                if use_udp:
+                                    udp_sender.send_frame(seq_id, data, is_h264=False, is_keyframe=True, send_ts_ms=send_ts_ms, enc_ms=enc_ms)
+                                    stream_state["transport"] = "udp"
+                                else:
+                                    stream_state["transport"] = "ws"
+                                    with frame_lock:
+                                        if seq_id > latest_frame["seq"]:
+                                            latest_frame["bytes"] = data
+                                            latest_frame["seq"] = seq_id
+                                            latest_frame["is_h264"] = False
+                                            latest_frame["is_key"] = True
+                                    _notify_loop(frame_ready)
                         except Exception:
                             pass
                         finally:
@@ -883,7 +975,7 @@ class HostServerController:
                 dx_idx = max(0, capture_state["idx"] - 1)
 
                 def _try_open_dxcam(target_mon_idx: int):
-                    if not (_HAS_DXCAM and _HAS_NP and _HAS_CV2):
+                    if not (_HAS_DXCAM and _HAS_NP):
                         return None
                     try:
                         cam = _dxcam.create(output_idx=max(0, target_mon_idx - 1), output_color="BGR")
@@ -908,8 +1000,8 @@ class HostServerController:
                     dx_cam = _try_open_dxcam(capture_state["idx"])
                     use_dxgi = dx_cam is not None
                     cap_name = "DXGI" if use_dxgi else "MSS"
-                    enc_name = "OpenCV" if (_HAS_CV2 and _HAS_NP) else "Pillow"
-                    self._emit("log", f"Движок захвата: {cap_name}+{enc_name} ({workers} поток.)")
+                    enc_hint = pvideo.detect_available_encoders()[0].upper() if pvideo.has_pyav() else "JPEG"
+                    self._emit("log", f"Движок: {cap_name} + {enc_hint} (макс. скорость)")
 
                     with mss.mss() as sct:
                         idx = capture_state["idx"] if 1 <= capture_state["idx"] < len(sct.monitors) else 1
@@ -925,6 +1017,7 @@ class HostServerController:
                                 mon = sct.monitors[idx]
                                 capture_state["dirty"] = False
                                 last_sig = None
+                                stream_state["force_idr"] = True
                                 if _HAS_DXCAM and idx - 1 != dx_idx:
                                     _close_dxcam()
                                     dx_idx = max(0, idx - 1)
@@ -940,9 +1033,52 @@ class HostServerController:
                             fps_target = cfg["fps"]
                             true_color = bool(cfg["true_color"])
                             frame_interval = 1.0 / max(15, fps_target)
+                            want_h264 = (
+                                cfg["codec_mode"] == "auto_h264"
+                                and not h264_failed_permanent
+                                and pvideo.has_pyav()
+                                and _HAS_NP
+                            )
 
-                            # Быстрый захват через DXGI (GPU) с автоматическим откатом на MSS
+                            # Инициализация или переконфигурация H.264 кодера (NVENC -> x264)
+                            if want_h264:
+                                ew, eh = _target_even_dims(mon_info["width"], mon_info["height"], mw_target)
+                                eff_br = max(3, min(40, int(auto_state["eff_bitrate"])))
+                                if h264_enc is None:
+                                    try:
+                                        h264_enc = pvideo.LowLatencyH264Encoder(ew, eh, fps=fps_target, bitrate_mbps=eff_br)
+                                        stream_state["codec"] = "h264"
+                                        stream_state["encoder"] = h264_enc.encoder_name
+                                        stream_state["dirty"] = False
+                                        self._emit("log", f"H.264 активен: {h264_enc.encoder_name.upper()} {ew}×{eh} @ {eff_br} Мбит/с")
+                                        _emit_info_async()
+                                    except Exception as exc:
+                                        h264_failed_permanent = True
+                                        want_h264 = False
+                                        stream_state["codec"] = "jpeg"
+                                        stream_state["encoder"] = "jpeg"
+                                        self._emit("log", f"H.264 недоступен ({exc}) — откат на Turbo-JPEG")
+                                        _emit_info_async()
+                                else:
+                                    try:
+                                        if h264_enc.reconfigure(ew, eh, fps_target, eff_br):
+                                            self._emit("log", f"H.264 перенастроен: {ew}×{eh}, {fps_target} FPS, {eff_br} Мбит/с")
+                                            _emit_info_async()
+                                    except Exception:
+                                        pass
+                            elif h264_enc is not None:
+                                _close_h264()
+                                stream_state["codec"] = "jpeg"
+                                stream_state["encoder"] = "jpeg"
+                                _emit_info_async()
+
+                            if want_h264 and h264_enc is not None and stream_state["force_idr"]:
+                                h264_enc.force_idr()
+                                stream_state["force_idr"] = False
+
+                            # Захват кадра (DXGI приоритетно, MSS в качестве надёжного резерва)
                             captured_np = None
+                            captured_pil = None
                             if use_dxgi and dx_cam is not None:
                                 try:
                                     fr = dx_cam.grab()
@@ -952,8 +1088,7 @@ class HostServerController:
                                         last_emit_time = t0
                                     else:
                                         dx_miss += 1
-                                        if (t0 - last_emit_time) >= 0.45 and dx_miss > 40:
-                                            # Долго нет обновлений — делаем редкий кадр через MSS
+                                        if (t0 - last_emit_time) >= 0.35 and dx_miss > 24:
                                             shot = sct.grab(mon)
                                             arr = _np.frombuffer(shot.bgra, dtype=_np.uint8).reshape(shot.height, shot.width, 4)
                                             captured_np = arr[:, :, :3].copy()
@@ -963,35 +1098,94 @@ class HostServerController:
                                     use_dxgi = False
                                     self._emit("log", "DXGI недоступен — переключение на MSS")
 
-                            if captured_np is not None:
-                                seq_counter += 1
-                                _submit_encode(seq_counter, captured_np, True, mw_target, q, true_color)
-                            elif not use_dxgi:
+                            if captured_np is None and captured_pil is None and not use_dxgi:
                                 shot = sct.grab(mon)
-                                if _HAS_NP and _HAS_CV2:
+                                if _HAS_NP and (want_h264 or _HAS_CV2):
                                     arr = _np.frombuffer(shot.bgra, dtype=_np.uint8).reshape(shot.height, shot.width, 4)
                                     sig = zlib.crc32(arr[::48, ::48, 0].tobytes())
-                                    if sig == last_sig and (t0 - last_emit_time) < 0.45:
+                                    if sig == last_sig and (t0 - last_emit_time) < 0.40 and not stream_state["force_idr"]:
                                         delay = max(0.001, frame_interval - (time.monotonic() - t0))
                                         time.sleep(delay)
                                         continue
                                     last_sig = sig
-                                    # Копируем только 3 канала BGR для безопасного параллельного сжатия
-                                    bgr_copy = arr[:, :, :3].copy()
+                                    captured_np = arr[:, :, :3] if want_h264 else arr[:, :, :3].copy()
                                     last_emit_time = t0
-                                    seq_counter += 1
-                                    _submit_encode(seq_counter, bgr_copy, True, mw_target, q, true_color)
                                 else:
                                     sig = zlib.crc32(shot.raw[::2039])
-                                    if sig == last_sig and (t0 - last_emit_time) < 0.45:
+                                    if sig == last_sig and (t0 - last_emit_time) < 0.40:
                                         delay = max(0.001, frame_interval - (time.monotonic() - t0))
                                         time.sleep(delay)
                                         continue
                                     last_sig = sig
-                                    img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1).copy()
+                                    captured_pil = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1).copy()
                                     last_emit_time = t0
-                                    seq_counter += 1
-                                    _submit_encode(seq_counter, img, False, mw_target, q, true_color)
+
+                            send_ts_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+                            if captured_np is not None and want_h264 and h264_enc is not None:
+                                try:
+                                    et0 = time.monotonic()
+                                    res = h264_enc.encode_bgr(captured_np)
+                                    enc_ms = max(1, int((time.monotonic() - et0) * 1000))
+                                    stream_state["enc_ms"] = enc_ms
+                                    h264_err_count = 0
+                                    if res is not None:
+                                        nal_bytes, is_key = res
+                                        seq_counter += 1
+                                        use_udp = (
+                                            udp_sender.has_live_client()
+                                            and not cfg["udp_fallback"]
+                                            and cfg["transport_mode"] != "ws_only"
+                                        )
+                                        if use_udp:
+                                            udp_sender.send_frame(
+                                                seq_counter,
+                                                nal_bytes,
+                                                is_h264=True,
+                                                is_keyframe=is_key,
+                                                send_ts_ms=send_ts_ms,
+                                                enc_ms=enc_ms,
+                                            )
+                                            if stream_state["transport"] != "udp":
+                                                stream_state["transport"] = "udp"
+                                                _emit_info_async()
+                                            cap_fps_count += 1
+                                        else:
+                                            if stream_state["transport"] != "ws":
+                                                stream_state["transport"] = "ws"
+                                                _emit_info_async()
+                                            packed = pvideo.pack_ws_h264(seq_counter, nal_bytes, is_key, send_ts_ms, enc_ms)
+                                            with frame_lock:
+                                                # Если предыдущий WS H.264 кадр ещё не ушёл, запрашиваем IDR чтобы не было артефактов
+                                                if latest_frame.get("unconsumed") and latest_frame.get("is_h264") and not is_key:
+                                                    h264_enc.force_idr()
+                                                latest_frame["bytes"] = packed
+                                                latest_frame["seq"] = seq_counter
+                                                latest_frame["is_h264"] = True
+                                                latest_frame["is_key"] = is_key
+                                                latest_frame["unconsumed"] = True
+                                            _notify_loop(frame_ready)
+                                except Exception as exc:
+                                    h264_err_count += 1
+                                    if h264_err_count >= 5:
+                                        _close_h264()
+                                        h264_failed_permanent = True
+                                        stream_state["codec"] = "jpeg"
+                                        stream_state["encoder"] = "jpeg"
+                                        self._emit("log", f"Сбой H.264 ({exc}) — переключение на Turbo-JPEG")
+                                        _emit_info_async()
+                            elif captured_np is not None:
+                                seq_counter += 1
+                                _submit_jpeg_encode(seq_counter, captured_np.copy(), True, mw_target, q, true_color, send_ts_ms)
+                            elif captured_pil is not None:
+                                seq_counter += 1
+                                _submit_jpeg_encode(seq_counter, captured_pil, False, mw_target, q, true_color, send_ts_ms)
+
+                            now_m = time.monotonic()
+                            if now_m - cap_fps_t0 >= 1.0 and stream_state["transport"] == "udp":
+                                self._emit("fps", int(cap_fps_count / max(0.001, now_m - cap_fps_t0)))
+                                cap_fps_count = 0
+                                cap_fps_t0 = now_m
 
                             delay = frame_interval - (time.monotonic() - t0)
                             if delay > 0.001:
@@ -1000,6 +1194,7 @@ class HostServerController:
                     if not session_stop.is_set():
                         self._emit("log", f"Захват экрана остановлен: {exc}")
                 finally:
+                    _close_h264()
                     _close_dxcam()
                     pool.shutdown(wait=False)
 
@@ -1014,6 +1209,22 @@ class HostServerController:
                     cfg["true_color"] = bool(src.get("true_color"))
                 if "auto_quality" in src:
                     cfg["auto_quality"] = bool(src.get("auto_quality"))
+                if "codec" in src:
+                    c = str(src.get("codec", "auto_h264")).lower()
+                    cfg["codec_mode"] = "jpeg_only" if c in ("jpeg", "jpeg_only") else "auto_h264"
+                    stream_state["force_idr"] = True
+                if "transport" in src:
+                    tr = str(src.get("transport", "auto_udp")).lower()
+                    cfg["transport_mode"] = "ws_only" if tr in ("ws", "ws_only") else "auto_udp"
+                    if cfg["transport_mode"] == "ws_only":
+                        stream_state["transport"] = "ws"
+                        stream_state["force_idr"] = True
+                    else:
+                        cfg["udp_fallback"] = False
+                if "bitrate_mbps" in src:
+                    br = max(3, min(40, int(src.get("bitrate_mbps", cfg["bitrate_mbps"]))))
+                    cfg["bitrate_mbps"] = br
+                    auto_state["eff_bitrate"] = br
 
             def _close_upload():
                 fh = upload_state.get("fh")
@@ -1110,13 +1321,31 @@ class HostServerController:
                                 + (" [Авто]" if cfg["auto_quality"] else "")
                                 + (" [4:4:4]" if cfg["true_color"] else ""),
                             )
+                        elif t == "request_idr":
+                            stream_state["force_idr"] = True
+                        elif t == "udp_fallback":
+                            cfg["udp_fallback"] = True
+                            stream_state["transport"] = "ws"
+                            stream_state["force_idr"] = True
+                            await _send_stream_info()
+                            self._emit("log", "UDP недоступен на клиенте — видео идёт через WebSocket")
+                        elif t == "udp_stats":
+                            loss_pct = max(0.0, min(100.0, float(msg.get("loss_pct", 0.0))))
+                            auto_state["loss_pct"] = loss_pct
+                            base_br = int(cfg["bitrate_mbps"])
+                            if loss_pct > 5.0:
+                                auto_state["eff_bitrate"] = max(4, int(auto_state["eff_bitrate"] * 0.78))
+                            elif loss_pct > 1.5:
+                                auto_state["eff_bitrate"] = max(4, int(auto_state["eff_bitrate"] * 0.90))
+                            elif loss_pct < 0.5 and auto_state["eff_bitrate"] < base_br:
+                                auto_state["eff_bitrate"] = min(base_br, auto_state["eff_bitrate"] + 1)
                         elif t == "config":
                             _apply_cfg(msg)
+                            await _send_stream_info()
                             self._emit(
                                 "log",
-                                f"Поток: {cfg['max_width']}px, Q={cfg['quality']}, {cfg['fps']} FPS"
-                                + (" [Авто]" if cfg["auto_quality"] else "")
-                                + (" [4:4:4]" if cfg["true_color"] else ""),
+                                f"Поток: {cfg['max_width']}px, {cfg['fps']} FPS, {cfg['bitrate_mbps']} Мбит/с, "
+                                f"{cfg['codec_mode']}/{cfg['transport_mode']}",
                             )
                         elif not authed:
                             continue
@@ -1274,13 +1503,12 @@ class HostServerController:
                     frame_count = 0
                     fps_t0 = time.monotonic()
                     while not self._stop_event.is_set() and not session_stop.is_set():
-                        # Адаптивное окно (4–6 кадров в полёте), чтобы RTT не резал FPS до 25-30
-                        cur_rtt = auto_state["rtt_ms"]
-                        max_in_flight = 6 if cur_rtt > 45.0 else 4
+                        # Компактное окно (1–2 кадра в полёте) для минимальной задержки без bufferbloat
+                        max_in_flight = 2 if stream_state["codec"] == "h264" else 2
                         if ack_state["enabled"] and ack_state["in_flight"] >= max_in_flight:
                             ack_event.clear()
                             try:
-                                await asyncio.wait_for(ack_event.wait(), timeout=0.04)
+                                await asyncio.wait_for(ack_event.wait(), timeout=0.025)
                             except asyncio.TimeoutError:
                                 ack_state["in_flight"] = max(0, ack_state["in_flight"] - 1)
                             continue
@@ -1292,6 +1520,7 @@ class HostServerController:
                         with frame_lock:
                             seq = latest_frame["seq"]
                             data = latest_frame["bytes"]
+                            latest_frame["unconsumed"] = False
                         if not data or seq == last_sent_seq:
                             continue
                         last_sent_seq = seq
@@ -1303,8 +1532,9 @@ class HostServerController:
                         frame_count += 1
                         now = time.monotonic()
                         if now - fps_t0 >= 1.0:
-                            actual_fps = int(frame_count / max(0.001, now - fps_t0))
-                            self._emit("fps", actual_fps)
+                            if stream_state["transport"] != "udp":
+                                actual_fps = int(frame_count / max(0.001, now - fps_t0))
+                                self._emit("fps", actual_fps)
                             frame_count = 0
                             fps_t0 = now
 
@@ -1324,6 +1554,7 @@ class HostServerController:
                 self._emit("log", f"Сессия {client_ip} завершена: {exc}")
             finally:
                 session_stop.set()
+                udp_sender.close()
                 if self._active_send is safe_send:
                     self._active_send = None
                 audio_streamer.stop()

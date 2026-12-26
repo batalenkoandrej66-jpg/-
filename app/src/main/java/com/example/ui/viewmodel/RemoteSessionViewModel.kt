@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.content.Context
+import android.view.Surface
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -27,6 +28,9 @@ import com.example.data.remote.RemoteResolution
 import com.example.data.remote.RemoteSessionEvent
 import com.example.data.remote.RemoteSessionState
 import com.example.data.remote.RemoteSystemAction
+import com.example.data.remote.StreamTelemetry
+import com.example.data.remote.TransportMode
+import com.example.data.remote.VideoCodecMode
 import com.example.data.remote.VncRfbClient
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -64,6 +68,11 @@ data class ActiveSessionUiState(
     val customQuality: Int = 78,
     val targetFps: Int = 120,
     val trueColor: Boolean = false,
+    val codecMode: VideoCodecMode = VideoCodecMode.AUTO_H264,
+    val transportMode: TransportMode = TransportMode.AUTO_UDP,
+    val bitrateMbps: Int = 16,
+    val activeCodecLabel: String = "H264",
+    val activeTransportLabel: String = "WS",
     val adaptiveAntiOcclusion: Boolean = true,
     val drawerOpen: Boolean = false,
     val drawerTab: ToolsDrawerTab = ToolsDrawerTab.DISPLAY,
@@ -108,9 +117,14 @@ class RemoteSessionViewModel(
     private val _clipboardToPhone = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val clipboardToPhone: SharedFlow<String> = _clipboardToPhone.asSharedFlow()
 
+    private val _telemetry = MutableStateFlow(StreamTelemetry())
+    val telemetry: StateFlow<StreamTelemetry> = _telemetry.asStateFlow()
+
     private var activeClient: RemoteClient? = null
     private var stateCollectorJob: Job? = null
+    private var telemetryCollectorJob: Job? = null
     private var eventCollectorJob: Job? = null
+    private var pendingSurface: Surface? = null
     private var sessionStartedAt: Long = 0L
     private var connectedMarked: Boolean = false
     private val latencySamples = mutableListOf<Int>()
@@ -155,6 +169,9 @@ class RemoteSessionViewModel(
                 RemoteProtocol.VNC_RFB -> VncRfbClient()
             }
             activeClient = client
+            pendingSurface?.let { surf ->
+                if (surf.isValid) client.attachVideoSurface(surf)
+            }
 
             stateCollectorJob = viewModelScope.launch {
                 client.state.collect { st ->
@@ -170,12 +187,23 @@ class RemoteSessionViewModel(
                 }
             }
 
+            telemetryCollectorJob = viewModelScope.launch {
+                client.telemetry.collect { tm ->
+                    _telemetry.value = tm
+                }
+            }
+
             eventCollectorJob = viewModelScope.launch {
                 client.events.collect { ev -> handleSessionEvent(ev) }
             }
 
             client.connect(profile)
         }
+    }
+
+    fun attachVideoSurface(surface: Surface?) {
+        pendingSurface = surface
+        activeClient?.attachVideoSurface(surface)
     }
 
     private fun handleSessionEvent(ev: RemoteSessionEvent) {
@@ -186,6 +214,20 @@ class RemoteSessionViewModel(
                         activeMonitorIdx = ev.monitorIdx,
                         monitors = ev.monitors.ifEmpty { it.monitors },
                         resolutions = ev.resolutions.ifEmpty { it.resolutions }
+                    )
+                }
+            }
+            is RemoteSessionEvent.StreamInfo -> {
+                val cLabel = when {
+                    ev.codec.equals("h264", true) && ev.encoder.equals("nvenc", true) -> "H264 NVENC"
+                    ev.codec.equals("h264", true) && ev.encoder.equals("x264", true) -> "H264 x264"
+                    ev.codec.equals("h264", true) -> "H264"
+                    else -> "JPEG"
+                }
+                _uiState.update {
+                    it.copy(
+                        activeCodecLabel = cLabel,
+                        activeTransportLabel = ev.transport.uppercase()
                     )
                 }
             }
@@ -405,6 +447,26 @@ class RemoteSessionViewModel(
         pushStreamConfig()
     }
 
+    fun updateCodecMode(mode: VideoCodecMode) {
+        _uiState.update { it.copy(codecMode = mode) }
+        pushStreamConfig()
+    }
+
+    fun updateTransportMode(mode: TransportMode) {
+        _uiState.update { it.copy(transportMode = mode) }
+        pushStreamConfig()
+    }
+
+    fun updateBitrateMbps(mbps: Int) {
+        _uiState.update { it.copy(bitrateMbps = mbps.coerceIn(4, 40)) }
+        pushStreamConfig()
+    }
+
+    fun requestKeyframe() {
+        activeClient?.sendInput(RemoteInputEvent.RequestIdr)
+        _uiState.update { it.copy(noticeText = "Запрошен ключевой кадр (IDR)") }
+    }
+
     private fun pushStreamConfig() {
         val st = _uiState.value
         val w = if (st.quality == StreamQuality.CUSTOM) st.customWidth else st.quality.maxWidth
@@ -415,7 +477,10 @@ class RemoteSessionViewModel(
                 maxWidth = w,
                 targetFps = st.targetFps,
                 trueColor = st.trueColor,
-                autoQuality = st.quality.isAuto
+                autoQuality = st.quality.isAuto,
+                codecMode = st.codecMode,
+                transportMode = st.transportMode,
+                bitrateMbps = st.bitrateMbps
             )
         )
     }
@@ -531,6 +596,8 @@ class RemoteSessionViewModel(
 
         stateCollectorJob?.cancel()
         stateCollectorJob = null
+        telemetryCollectorJob?.cancel()
+        telemetryCollectorJob = null
         eventCollectorJob?.cancel()
         eventCollectorJob = null
 

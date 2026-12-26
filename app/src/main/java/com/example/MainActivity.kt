@@ -271,7 +271,9 @@ private fun PulseDeckApp(
     if (inStream) {
         RemoteStreamScreen(
             state = sessionState,
+            telemetryFlow = sessionViewModel.telemetry,
             isInPip = isInPip,
+            onAttachVideoSurface = sessionViewModel::attachVideoSurface,
             onInput = sessionViewModel::sendInput,
             onResetInputs = sessionViewModel::resetAllInputs,
             onControlModeChange = sessionViewModel::setControlMode,
@@ -294,6 +296,10 @@ private fun PulseDeckApp(
             onCustomParamsChange = sessionViewModel::updateCustomStreamParams,
             onFpsChange = sessionViewModel::updateTargetFps,
             onTrueColorChange = sessionViewModel::toggleTrueColor,
+            onCodecModeChange = sessionViewModel::updateCodecMode,
+            onTransportModeChange = sessionViewModel::updateTransportMode,
+            onBitrateChange = sessionViewModel::updateBitrateMbps,
+            onRequestIdr = sessionViewModel::requestKeyframe,
             onAdaptiveAntiOcclusionChange = sessionViewModel::toggleAdaptiveAntiOcclusion,
             onSwitchMonitor = sessionViewModel::switchMonitor,
             onSetResolution = sessionViewModel::setResolution,

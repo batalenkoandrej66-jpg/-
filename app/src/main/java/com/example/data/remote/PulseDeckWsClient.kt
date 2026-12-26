@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Base64
+import android.view.Surface
 import com.example.data.local.PcProfileEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,8 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,13 +49,49 @@ class PulseDeckWsClient(
     private val _state = MutableStateFlow<RemoteSessionState>(RemoteSessionState.Disconnected)
     override val state: StateFlow<RemoteSessionState> = _state.asStateFlow()
 
+    private val _telemetry = MutableStateFlow(StreamTelemetry())
+    override val telemetry: StateFlow<StreamTelemetry> = _telemetry.asStateFlow()
+
     private val _events = MutableSharedFlow<RemoteSessionEvent>(extraBufferCapacity = 64)
     override val events: Flow<RemoteSessionEvent> = _events.asSharedFlow()
 
     private val audioPlayer = PcAudioPlayer()
 
+    private val h264Decoder = H264MediaCodecDecoder(
+        onFrameRendered = { decodeMs, encMs, w, h ->
+            measuredDecodeMs.set(decodeMs)
+            if (encMs > 0) measuredEncodeMs.set(encMs)
+            if (w > 0 && h > 0) {
+                remoteWidth = w
+                remoteHeight = h
+            }
+            frameCounter.incrementAndGet()
+            if (!isH264Active) {
+                isH264Active = true
+                publishStreamingModeIfChanged()
+            }
+        },
+        onRequestIdr = { sendIdrRequestThrottled() },
+        onDecoderFailed = { reason ->
+            codecMode = VideoCodecMode.JPEG_ONLY
+            isH264Active = false
+            activeCodecLabel = "JPEG"
+            _events.tryEmit(
+                RemoteSessionEvent.SystemNotice("Откат на JPEG ($reason)", ok = false)
+            )
+            lastConfigSnapshot?.let { sendInput(it.copy(codecMode = VideoCodecMode.JPEG_ONLY)) }
+            publishStreamingModeIfChanged()
+        }
+    )
+
     @Volatile
     private var webSocket: WebSocket? = null
+    @Volatile
+    private var udpReceiver: UdpVideoReceiver? = null
+    @Volatile
+    private var connectedHost: String = ""
+    @Volatile
+    private var connectedUseTls: Boolean = false
     @Volatile
     private var serverName: String = "PC Host"
     @Volatile
@@ -66,6 +105,18 @@ class PulseDeckWsClient(
     @Volatile
     private var activeNetworkLabel: String = "Wi-Fi"
     @Volatile
+    private var activeCodecLabel: String = "H264"
+    @Volatile
+    private var activeTransportLabel: String = "WS"
+    @Volatile
+    private var isH264Active: Boolean = false
+    @Volatile
+    private var codecMode: VideoCodecMode = VideoCodecMode.AUTO_H264
+    @Volatile
+    private var transportMode: TransportMode = TransportMode.AUTO_UDP
+    @Volatile
+    private var lastConfigSnapshot: RemoteInputEvent.ConfigUpdate? = null
+    @Volatile
     private var useTrueColorDecode: Boolean = false
     @Volatile
     private var lastBitmapConfig: Bitmap.Config = Bitmap.Config.RGB_565
@@ -75,12 +126,17 @@ class PulseDeckWsClient(
     private val lastFpsTickMs = AtomicLong(0L)
     private val measuredFps = AtomicInteger(0)
     private val measuredLatencyMs = AtomicInteger(-1)
+    private val measuredEncodeMs = AtomicInteger(0)
     private val measuredDecodeMs = AtomicInteger(0)
     @Volatile
     private var measuredBitrateMbps: Float = 0f
+    @Volatile
+    private var measuredLossPct: Float = 0f
     private val pendingPingSentAt = AtomicLong(0L)
+    private val lastIdrRequestMs = AtomicLong(0L)
 
     private var heartbeatJob: Job? = null
+    private var telemetryJob: Job? = null
     private var decoderJob: Job? = null
     private val latestFrameBytes = AtomicReference<ByteArray?>(null)
     private val frameSignal = Channel<Unit>(capacity = Channel.CONFLATED)
@@ -108,7 +164,10 @@ class PulseDeckWsClient(
             .build()
     }
 
-    private fun detectNetworkLabel(useTls: Boolean): String {
+    private fun detectNetworkLabel(host: String, useTls: Boolean): String {
+        if (host.startsWith("100.")) {
+            return if (useTls) "Tailscale • WSS" else "Tailscale"
+        }
         val ctx = appContext ?: return if (useTls) "WSS" else "Wi-Fi"
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
         val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
@@ -123,6 +182,52 @@ class PulseDeckWsClient(
         }
     }
 
+    override fun attachVideoSurface(surface: Surface?) {
+        h264Decoder.setSurface(surface)
+        if (surface != null && surface.isValid) {
+            sendIdrRequestThrottled()
+        }
+    }
+
+    private fun sendIdrRequestThrottled() {
+        val now = System.currentTimeMillis()
+        val prev = lastIdrRequestMs.get()
+        if (now - prev < 240L) return
+        if (lastIdrRequestMs.compareAndSet(prev, now)) {
+            webSocket?.send("""{"type":"request_idr"}""")
+        }
+    }
+
+    private fun publishStreamingModeIfChanged() {
+        val cur = _state.value
+        if (cur is RemoteSessionState.Streaming && cur.isH264Active != isH264Active) {
+            _state.value = cur.copy(
+                isH264Active = isH264Active,
+                remoteWidth = remoteWidth,
+                remoteHeight = remoteHeight,
+                networkLabel = activeNetworkLabel
+            )
+        }
+        pushTelemetryNow()
+    }
+
+    private fun pushTelemetryNow() {
+        _telemetry.value = StreamTelemetry(
+            fps = measuredFps.get(),
+            latencyMs = measuredLatencyMs.get(),
+            bitrateMbps = measuredBitrateMbps,
+            frameEncodeMs = measuredEncodeMs.get(),
+            frameDecodeMs = measuredDecodeMs.get(),
+            lossPercent = measuredLossPct,
+            codecLabel = activeCodecLabel,
+            transportLabel = activeTransportLabel,
+            networkLabel = activeNetworkLabel,
+            remoteWidth = remoteWidth,
+            remoteHeight = remoteHeight,
+            isH264Active = isH264Active
+        )
+    }
+
     override suspend fun connect(profile: PcProfileEntity) {
         disconnectInternal()
         closedByClient = false
@@ -131,15 +236,24 @@ class PulseDeckWsClient(
         bytesReceivedInWindow.set(0L)
         measuredFps.set(0)
         measuredLatencyMs.set(-1)
+        measuredEncodeMs.set(0)
         measuredDecodeMs.set(0)
         measuredBitrateMbps = 0f
+        measuredLossPct = 0f
+        isH264Active = false
+        activeCodecLabel = if (codecMode == VideoCodecMode.JPEG_ONLY) "JPEG" else "H264"
+        activeTransportLabel = "WS"
         lastFpsTickMs.set(System.currentTimeMillis())
 
         val parsed = NetworkValidators.parseEndpoint(profile.ipAddress, profile.port, profile.useTls)
         val cleanHost = parsed.host
         val effectivePort = parsed.port ?: if (parsed.useTls) 443 else profile.port
         val useTls = parsed.useTls || effectivePort == 443
-        activeNetworkLabel = detectNetworkLabel(useTls)
+        connectedHost = cleanHost
+        connectedUseTls = useTls
+        activeNetworkLabel = detectNetworkLabel(cleanHost, useTls)
+        activeTransportLabel = if (useTls) "WSS" else "WS"
+        pushTelemetryNow()
 
         if (cleanHost.equals("127.0.0.1", ignoreCase = true) || cleanHost.equals("localhost", ignoreCase = true)) {
             _state.value = RemoteSessionState.Error(
@@ -173,9 +287,13 @@ class PulseDeckWsClient(
                     put("fps", profile.targetFps.coerceIn(15, 144))
                     put("auto_quality", quality.isAuto)
                     put("true_color", false)
+                    put("codec", codecMode.wireValue)
+                    put("transport", if (useTls) TransportMode.WS_ONLY.wireValue else transportMode.wireValue)
+                    put("bitrate_mbps", 16)
                 }
                 ws.send(hello.toString())
                 startHeartbeat(ws)
+                startTelemetryTicker(ws)
                 startFrameDecoder()
             }
 
@@ -187,15 +305,31 @@ class PulseDeckWsClient(
                 val arr = bytes.toByteArray()
                 if (arr.isEmpty()) return
                 bytesReceivedInWindow.addAndGet(arr.size.toLong())
-                // 0x02 = PCM-пакет звука с ПК, иначе JPEG-кадр видео
-                if (arr[0] == 0x02.toByte()) {
-                    audioPlayer.playPacket(arr)
-                    return
+                when (arr[0]) {
+                    0x02.toByte() -> {
+                        // PCM-пакет звука с ПК
+                        audioPlayer.playPacket(arr)
+                        return
+                    }
+                    0x01.toByte() -> {
+                        // H.264 Annex-B кадр: <BIIBB (11 байт) + NAL
+                        if (arr.size > 11) {
+                            val flags = arr[9].toInt() and 0xFF
+                            val encMs = arr[10].toInt() and 0xFF
+                            val isKey = (flags and 0x01) != 0
+                            val nal = arr.copyOfRange(11, arr.size)
+                            h264Decoder.submitFrame(nal, isKey, encMs)
+                            ws.send("""{"type":"ack"}""")
+                        }
+                        return
+                    }
+                    else -> {
+                        // JPEG-кадр (резервный / совместимый режим)
+                        latestFrameBytes.set(arr)
+                        frameSignal.trySend(Unit)
+                        ws.send("""{"type":"ack"}""")
+                    }
                 }
-                latestFrameBytes.set(arr)
-                frameSignal.trySend(Unit)
-                // Немедленный лёгкий ack без блокировки декодера
-                ws.send("""{"type":"ack"}""")
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
@@ -253,9 +387,62 @@ class PulseDeckWsClient(
         }
     }
 
+    private fun startTelemetryTicker(ws: WebSocket) {
+        telemetryJob?.cancel()
+        telemetryJob = scope.launch {
+            var tick = 0
+            while (isActive) {
+                delay(250)
+                tick++
+                val now = System.currentTimeMillis()
+                val elapsed = now - lastFpsTickMs.get()
+                if (elapsed >= 1000L) {
+                    val sec = elapsed.coerceAtLeast(1L) / 1000f
+                    val count = frameCounter.getAndSet(0)
+                    val fps = ((count * 1000L) / elapsed.coerceAtLeast(1L)).toInt()
+                    var bytes = bytesReceivedInWindow.getAndSet(0L)
+                    udpReceiver?.let { udp ->
+                        val (lossPct, udpBytes) = udp.consumeStats()
+                        measuredLossPct = lossPct
+                        bytes += udpBytes
+                        if (activeTransportLabel == "UDP") {
+                            ws.send(
+                                JSONObject().apply {
+                                    put("type", "udp_stats")
+                                    put("loss_pct", lossPct.toDouble())
+                                }.toString()
+                            )
+                        }
+                    }
+                    measuredBitrateMbps = (bytes * 8f) / (sec * 1_000_000f)
+                    measuredFps.set(fps)
+                    lastFpsTickMs.set(now)
+                }
+                pushTelemetryNow()
+                if (tick % 4 == 0) {
+                    val cur = _state.value
+                    if (cur is RemoteSessionState.Streaming && cur.isH264Active) {
+                        _state.value = cur.copy(
+                            fps = measuredFps.get(),
+                            latencyMs = measuredLatencyMs.get(),
+                            bitrateMbps = measuredBitrateMbps,
+                            frameDecodeMs = measuredDecodeMs.get(),
+                            lossPercent = measuredLossPct,
+                            remoteWidth = remoteWidth,
+                            remoteHeight = remoteHeight,
+                            networkLabel = activeNetworkLabel
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun stopHeartbeat() {
         heartbeatJob?.cancel()
         heartbeatJob = null
+        telemetryJob?.cancel()
+        telemetryJob = null
     }
 
     private fun startFrameDecoder() {
@@ -316,6 +503,29 @@ class PulseDeckWsClient(
                     if (monitors.isNotEmpty() || resolutions.isNotEmpty()) {
                         _events.tryEmit(RemoteSessionEvent.HostCapabilities(monitorIdx, monitors, resolutions))
                     }
+                    val hostCodec = json.optString("codec", "jpeg")
+                    val hostEncoder = json.optString("encoder", hostCodec)
+                    val hostTransport = json.optString("transport", activeTransportLabel.lowercase())
+                    val hostBitrate = json.optInt("bitrate_mbps", 16)
+                    val udpPort = json.optInt("udp_port", 0)
+                    val udpToken = json.optLong("udp_token", 0L).toInt()
+                    updateStreamLabels(hostCodec, hostEncoder, hostTransport)
+                    h264Decoder.updateExpectedSize(remoteWidth, remoteHeight)
+                    if (hostCodec == "h264") {
+                        isH264Active = true
+                    }
+                    _events.tryEmit(
+                        RemoteSessionEvent.StreamInfo(
+                            codec = hostCodec,
+                            encoder = hostEncoder,
+                            transport = hostTransport,
+                            bitrateMbps = hostBitrate,
+                            encMs = 0
+                        )
+                    )
+                    if (!connectedUseTls && transportMode == TransportMode.AUTO_UDP && udpPort > 0 && udpToken != 0) {
+                        startUdpReceiver(connectedHost, udpPort, udpToken)
+                    }
                     _state.value = RemoteSessionState.Streaming(
                         frame = currentFrame,
                         remoteWidth = remoteWidth,
@@ -325,18 +535,38 @@ class PulseDeckWsClient(
                         serverName = serverName,
                         bitrateMbps = measuredBitrateMbps,
                         frameDecodeMs = measuredDecodeMs.get(),
-                        lossPercent = 0f,
-                        networkLabel = activeNetworkLabel
+                        lossPercent = measuredLossPct,
+                        networkLabel = activeNetworkLabel,
+                        isH264Active = isH264Active
                     )
+                    pushTelemetryNow()
+                }
+                "stream_info" -> {
+                    val hostCodec = json.optString("codec", if (isH264Active) "h264" else "jpeg")
+                    val hostEncoder = json.optString("encoder", hostCodec)
+                    val hostTransport = json.optString("transport", activeTransportLabel.lowercase())
+                    val hostBitrate = json.optInt("bitrate_mbps", 16)
+                    val encMs = json.optInt("enc_ms", 0)
+                    if (encMs > 0) measuredEncodeMs.set(encMs)
+                    val wantH264 = hostCodec == "h264" && codecMode != VideoCodecMode.JPEG_ONLY
+                    isH264Active = wantH264
+                    updateStreamLabels(hostCodec, hostEncoder, hostTransport)
+                    _events.tryEmit(
+                        RemoteSessionEvent.StreamInfo(
+                            codec = hostCodec,
+                            encoder = hostEncoder,
+                            transport = hostTransport,
+                            bitrateMbps = hostBitrate,
+                            encMs = encMs
+                        )
+                    )
+                    publishStreamingModeIfChanged()
                 }
                 "pong" -> {
                     val sent = json.optLong("ts", pendingPingSentAt.get())
                     val rtt = (System.currentTimeMillis() - sent).toInt().coerceAtLeast(1)
                     measuredLatencyMs.set(rtt)
-                    val cur = _state.value
-                    if (cur is RemoteSessionState.Streaming) {
-                        _state.value = cur.copy(latencyMs = rtt)
-                    }
+                    pushTelemetryNow()
                 }
                 "clipboard_data" -> {
                     _events.tryEmit(RemoteSessionEvent.ClipboardReceived(json.optString("text", "")))
@@ -510,6 +740,10 @@ class PulseDeckWsClient(
                 lastFpsTickMs.set(now)
             }
 
+            if (isH264Active) {
+                isH264Active = false
+            }
+            activeCodecLabel = "JPEG"
             _state.value = RemoteSessionState.Streaming(
                 frame = bitmap,
                 remoteWidth = remoteWidth,
@@ -519,8 +753,9 @@ class PulseDeckWsClient(
                 serverName = serverName,
                 bitrateMbps = measuredBitrateMbps,
                 frameDecodeMs = decodeMs,
-                lossPercent = 0f,
-                networkLabel = activeNetworkLabel
+                lossPercent = measuredLossPct,
+                networkLabel = activeNetworkLabel,
+                isH264Active = false
             )
         } catch (_: OutOfMemoryError) {
             System.gc()
@@ -663,12 +898,28 @@ class PulseDeckWsClient(
             }
             is RemoteInputEvent.ConfigUpdate -> {
                 useTrueColorDecode = event.trueColor
+                codecMode = event.codecMode
+                transportMode = event.transportMode
+                lastConfigSnapshot = event
+                if (event.codecMode == VideoCodecMode.JPEG_ONLY) {
+                    isH264Active = false
+                    activeCodecLabel = "JPEG"
+                    h264Decoder.markAwaitingKeyframe()
+                    publishStreamingModeIfChanged()
+                }
                 payload.put("type", "config")
                 payload.put("quality", event.jpegQuality)
                 payload.put("max_width", event.maxWidth)
                 payload.put("fps", event.targetFps.coerceIn(15, 144))
                 payload.put("true_color", event.trueColor)
                 payload.put("auto_quality", event.autoQuality)
+                payload.put("codec", event.codecMode.wireValue)
+                payload.put("transport", if (connectedUseTls) TransportMode.WS_ONLY.wireValue else event.transportMode.wireValue)
+                payload.put("bitrate_mbps", event.bitrateMbps.coerceIn(4, 40))
+            }
+            RemoteInputEvent.RequestIdr -> {
+                h264Decoder.markAwaitingKeyframe()
+                payload.put("type", "request_idr")
             }
             is RemoteInputEvent.SwitchMonitor -> {
                 payload.put("type", "switch_monitor")
@@ -750,9 +1001,67 @@ class PulseDeckWsClient(
         _state.value = RemoteSessionState.Disconnected
     }
 
+    private fun updateStreamLabels(codec: String, encoder: String, transport: String) {
+        activeCodecLabel = when {
+            codec.equals("h264", true) && encoder.equals("nvenc", true) -> "H264 NVENC"
+            codec.equals("h264", true) && encoder.equals("x264", true) -> "H264 x264"
+            codec.equals("h264", true) -> "H264"
+            else -> "JPEG"
+        }
+        activeTransportLabel = when {
+            transport.equals("udp", true) -> "UDP"
+            connectedUseTls -> "WSS"
+            else -> "WS"
+        }
+    }
+
+    private fun startUdpReceiver(host: String, udpPort: Int, token: Int) {
+        stopUdpReceiver()
+        val receiver = UdpVideoReceiver(
+            host = host,
+            port = udpPort,
+            token = token,
+            onFrame = { data, isH264, isKeyframe, encMs ->
+                if (isH264 && codecMode != VideoCodecMode.JPEG_ONLY) {
+                    h264Decoder.submitFrame(data, isKeyframe, encMs)
+                } else {
+                    if (encMs > 0) measuredEncodeMs.set(encMs)
+                    latestFrameBytes.set(data)
+                    frameSignal.trySend(Unit)
+                }
+            },
+            onUdpActive = {
+                activeTransportLabel = "UDP"
+                pushTelemetryNow()
+                sendIdrRequestThrottled()
+            },
+            onUdpTimeout = {
+                activeTransportLabel = if (connectedUseTls) "WSS" else "WS"
+                webSocket?.send("""{"type":"udp_fallback"}""")
+                pushTelemetryNow()
+            },
+            onFrameDropped = { wasH264 ->
+                if (wasH264) {
+                    h264Decoder.markAwaitingKeyframe()
+                    sendIdrRequestThrottled()
+                }
+            }
+        )
+        udpReceiver = receiver
+        receiver.start()
+    }
+
+    private fun stopUdpReceiver() {
+        val r = udpReceiver
+        udpReceiver = null
+        r?.stop()
+    }
+
     private fun disconnectInternal() {
         stopHeartbeat()
+        stopUdpReceiver()
         stopFrameDecoder()
+        h264Decoder.release()
         audioPlayer.release()
         dlBuffer = null
         runCatching {
@@ -761,6 +1070,7 @@ class PulseDeckWsClient(
         }
         webSocket = null
         currentFrame = null
+        isH264Active = false
         for (i in bitmapRing.indices) {
             bitmapRing[i] = null
         }

@@ -7,5 +7,6 @@ opencv-python-headless>=4.9.0
 dxcam>=0.0.5; sys_platform == "win32"
 comtypes>=1.2.0; sys_platform == "win32"
 pyaudiowpatch>=0.2.12.6; sys_platform == "win32"
+av>=12.0.0
 # Опционально для виртуального Xbox 360 геймпада на Windows:
 # vgamepad>=0.1.0

@@ -96,6 +96,8 @@ import com.example.data.local.StreamQuality
 import com.example.data.remote.RemoteInputEvent
 import com.example.data.remote.RemoteSystemAction
 import com.example.data.remote.SystemShortcut
+import com.example.data.remote.TransportMode
+import com.example.data.remote.VideoCodecMode
 import com.example.ui.viewmodel.ActiveSessionUiState
 import com.example.ui.viewmodel.ToolsDrawerTab
 
@@ -111,6 +113,10 @@ fun StreamToolsDrawer(
     onQualityChange: (StreamQuality) -> Unit,
     onCustomParamsChange: (Int, Int) -> Unit,
     onTrueColorChange: (Boolean) -> Unit,
+    onCodecModeChange: (VideoCodecMode) -> Unit,
+    onTransportModeChange: (TransportMode) -> Unit,
+    onBitrateChange: (Int) -> Unit,
+    onRequestIdr: () -> Unit,
     onSwitchMonitor: (Int) -> Unit,
     onSetResolution: (Int, Int) -> Unit,
     onRestoreResolution: () -> Unit,
@@ -238,6 +244,10 @@ fun StreamToolsDrawer(
                             onQualityChange = onQualityChange,
                             onCustomParamsChange = onCustomParamsChange,
                             onTrueColorChange = onTrueColorChange,
+                            onCodecModeChange = onCodecModeChange,
+                            onTransportModeChange = onTransportModeChange,
+                            onBitrateChange = onBitrateChange,
+                            onRequestIdr = onRequestIdr,
                             onSwitchMonitor = onSwitchMonitor,
                             onSetResolution = onSetResolution,
                             onRestoreResolution = onRestoreResolution,
@@ -294,6 +304,10 @@ private fun DisplayTabContent(
     onQualityChange: (StreamQuality) -> Unit,
     onCustomParamsChange: (Int, Int) -> Unit,
     onTrueColorChange: (Boolean) -> Unit,
+    onCodecModeChange: (VideoCodecMode) -> Unit,
+    onTransportModeChange: (TransportMode) -> Unit,
+    onBitrateChange: (Int) -> Unit,
+    onRequestIdr: () -> Unit,
     onSwitchMonitor: (Int) -> Unit,
     onSetResolution: (Int, Int) -> Unit,
     onRestoreResolution: () -> Unit,
@@ -416,6 +430,77 @@ private fun DisplayTabContent(
                     )
                 }
             }
+        }
+
+        DrawerSectionLabel("Видеодвижок и канал")
+        DrawerCard {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Активно: ${state.activeCodecLabel} • ${state.activeTransportLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VideoCodecMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = state.codecMode == mode,
+                            onClick = { onCodecModeChange(mode) },
+                            label = { Text(mode.displayName, maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                            ),
+                            modifier = Modifier.testTag("drawer_codec_${mode.wireValue}")
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TransportMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = state.transportMode == mode,
+                            onClick = { onTransportModeChange(mode) },
+                            label = { Text(mode.displayName, maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.22f),
+                                selectedLabelColor = MaterialTheme.colorScheme.secondary
+                            ),
+                            modifier = Modifier.testTag("drawer_transport_${mode.wireValue}")
+                        )
+                    }
+                }
+                Text(
+                    text = "Битрейт H.264: ${state.bitrateMbps} Мбит/с",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Slider(
+                    value = state.bitrateMbps.toFloat(),
+                    onValueChange = { onBitrateChange(it.toInt()) },
+                    valueRange = 4f..40f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = MaterialTheme.colorScheme.primary,
+                        activeTrackColor = MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier.testTag("drawer_bitrate_slider")
+                )
+            }
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+            DrawerRowItem(
+                title = "Обновить кадр (IDR)",
+                value = "Сброс",
+                leadingIcon = Icons.Rounded.Refresh,
+                onClick = onRequestIdr,
+                tag = "drawer_request_idr_button"
+            )
         }
 
         DrawerSectionLabel("Цветопередача")
