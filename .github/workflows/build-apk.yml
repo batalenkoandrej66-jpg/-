@@ -1,4 +1,4 @@
-name: Build PulseDeck (Android APK + PC Host EXE)
+name: Build PulseDeck (Android APK + iOS IPA + PC Host EXE)
 
 on:
   push:
@@ -103,10 +103,103 @@ jobs:
           path: dist/PulseDeckHost.exe
           retention-days: 30
 
+  build-ios-ipa:
+    name: Build iOS IPA (unsigned)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate AppIcon and HeroIcon asset catalog
+        run: |
+          SRC_ICON="app/src/main/res/drawable/ic_launcher_art_1798213138428.jpg"
+          ASSETS_DIR="ios/PulseDeck/Assets.xcassets"
+          mkdir -p "$ASSETS_DIR/AppIcon.appiconset" "$ASSETS_DIR/HeroIcon.imageset"
+
+          cat > "$ASSETS_DIR/Contents.json" <<'EOF'
+          {
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+
+          sips -s format png -z 1024 1024 "$SRC_ICON" --out "$ASSETS_DIR/AppIcon.appiconset/AppIcon.png"
+          cat > "$ASSETS_DIR/AppIcon.appiconset/Contents.json" <<'EOF'
+          {
+            "images" : [
+              {
+                "filename" : "AppIcon.png",
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+
+          cp "$SRC_ICON" "$ASSETS_DIR/HeroIcon.imageset/HeroIcon.jpg"
+          cat > "$ASSETS_DIR/HeroIcon.imageset/Contents.json" <<'EOF'
+          {
+            "images" : [
+              {
+                "filename" : "HeroIcon.jpg",
+                "idiom" : "universal"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+
+      - name: Generate Xcode project with XcodeGen
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release app for iOS device
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project PulseDeck.xcodeproj \
+            -scheme PulseDeck \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package PulseDeck.ipa
+        working-directory: ios
+        run: |
+          rm -rf ipa_staging PulseDeck.ipa
+          mkdir -p ipa_staging/Payload
+          cp -R build/Build/Products/Release-iphoneos/PulseDeck.app ipa_staging/Payload/PulseDeck.app
+          cd ipa_staging && zip -qry ../PulseDeck.ipa Payload
+
+      - name: Upload PulseDeck.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulseDeck-iOS-IPA
+          path: ios/PulseDeck.ipa
+          retention-days: 30
+
   publish-release:
     name: Publish direct download Release
-    needs: [ build-android-apk, build-windows-host ]
-    if: always() && (needs.build-android-apk.result == 'success' || needs.build-windows-host.result == 'success')
+    needs: [ build-android-apk, build-ios-ipa, build-windows-host ]
+    if: always() && (needs.build-android-apk.result == 'success' || needs.build-ios-ipa.result == 'success' || needs.build-windows-host.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Download Android APK artifact
@@ -114,6 +207,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: PulseDeck-Android-APK
+          path: release-files
+
+      - name: Download iOS IPA artifact
+        if: needs.build-ios-ipa.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: PulseDeck-iOS-IPA
           path: release-files
 
       - name: Download Windows EXE artifact
@@ -127,11 +227,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: PulseDeck (APK + PC Host EXE)
+          name: PulseDeck (Android APK + iOS IPA + PC Host EXE)
           body: |
             Готовые файлы для установки:
             - **PulseDeck.apk** — приложение для Android (скачайте и установите на телефон).
+            - **PulseDeck.ipa** — нативное SwiftUI-приложение для iPhone / iPad (без подписи).
             - **PulseDeckHost.exe** — приложение-хост для Windows (запустите на ПК и введите IP в телефоне).
+
+            ### Как установить PulseDeck.ipa на iPhone / iPad
+            - **Sideloadly (Windows / macOS):** откройте Sideloadly, перетащите `PulseDeck.ipa`, введите свой Apple ID и нажмите Start.
+            - **AltStore / SideStore:** откройте AltStore/SideStore → вкладка My Apps → «+» → выберите `PulseDeck.ipa`.
+            - **TrollStore (совместимые версии iOS):** просто откройте `PulseDeck.ipa` через TrollStore для постоянной установки.
+            - **ESign / Feather / платный сертификат:** импортируйте `PulseDeck.ipa`, подпишите своим сертификатом и установите.
+            - После установки через бесплатный Apple ID зайдите в **Настройки → Основные → VPN и управление устройством** и нажмите «Доверять», затем разрешите доступ к **Локальной сети**.
           files: release-files/*
           prerelease: false
           make_latest: "true"
